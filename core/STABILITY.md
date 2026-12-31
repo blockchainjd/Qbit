@@ -6,7 +6,7 @@ This is a private regtest checkpoint. Use the same offline `qbitd-lab` and pinne
 node core/recovery-relay.mjs --datadir "$HOME/qbit-wallet-lab" --link "$HOME/qbit-link" --interval 10
 ```
 
-The HTTP block format, legacy paired links, TLS 1.3 identities and Core validation rules are unchanged. A pull gives the preferred source up to 15 seconds before starting another request. An unavailable source falls back to the next peer. Once a page updates Core the next request advertises the new local tip, including a valid prefix preceding a rejected block. The relay tracks lagging and competing branches in memory. The command also [saves locator hints](#restart-the-receiver-at-height-33) for the next startup. Parallel requests after the grace period can still overlap. Concurrent callers share a single round.
+The HTTP block format, legacy paired links, TLS 1.3 identities and Core validation rules are unchanged. A pull gives the preferred source up to 15 seconds before starting another request. An unavailable source falls back to the next peer. Once a page updates Core the next request advertises the new local tip, including a valid prefix preceding a rejected block. The relay tracks lagging and competing branches in memory. The command also [saves locator hints](#restart-the-receiver-at-height-33) for the next startup. Peers that [share the current checkpoint](#two-miners-on-the-same-parent) use ordered page reads with tip probing enabled. Other requests can still overlap after the grace period. Concurrent callers share a single round.
 
 The process reports each source separately. If a previously verified daemon restarts, the follower closes its listener, reloads the local cookie and requires the original chain, genesis, version, wallet capability and disabled P2P checks to succeed before serving again. The first startup requires a working local node. Use Ctrl+C to stop.
 
@@ -450,6 +450,54 @@ The guard applies to a lagging peer on the local active chain. Older
 servers, a failed initial probe, concurrent downloads from multiple
 sources and competing branches can still produce repeats. These trials
 use an isolated confirmed-block relay on a single host.
+
+## Two miners on the same parent
+
+A and B both extend block 28. Their mining commands overlap and produce
+distinct blocks with equal work at height 29. C last saw both peers at 16.
+It needs the 12 shared blocks, 17–28, and both siblings. Counting by height
+would incorrectly classify one sibling as a repeat.
+
+The server uses the first matching active hash. Previously C could offer
+its old checkpoint at 16 before the shared parent at 28. The other peer
+then sent the shared blocks again. The receiver now orders an older active
+checkpoint by height when the peer tip is unknown or its probe fails.
+A stored side branch keeps its own cursor. Only Core selects the best chain.
+
+With tip probing enabled, if every peer's checkpoint matches the local tip
+at the start of a round, the receiver asks one peer at a time. At the
+15-second grace deadline a request still waiting for headers yields to the
+next peer and gets one retry after the other reads. If the response has
+started, the receiver waits for it to finish or hit the transport deadline
+(60 seconds total). This can delay failover. It prevents two peers from
+getting the same stale locator before the first page has been checked.
+
+| Transfer to C during the tie | First page | Second page | Repeats | Page bytes |
+| --- | --- | --- | ---: | ---: |
+| Previous receiver, delayed A | 17–29B | 17–29A | 12 | 13,540 |
+| Ordered reads, delayed A | 17–29B | 29A | 0 | 7,552 |
+| Ordered reads, A already streaming | 17–29A | 29B | 0 | 7,552 |
+
+The totals cover decoded JSON block pages only. A later block on the
+winning branch takes C to 30 with one more body. A tied poll and the
+settled polls return no blocks. The three nodes agree on the tip, work
+and UTXO digest, pass level-four verification and have empty mempools.
+
+Use the [guest driver](../lab/competing.py) with fresh report paths and
+the same VM tools and pinned offline build as the moving-peer trial.
+
+```sh
+python3 -B lab/competing.py "$TOOLS" "$OFFLINE_DAEMON" "$DELAYED_REPORT"
+python3 -B lab/competing.py "$TOOLS" "$OFFLINE_DAEMON" "$STREAM_REPORT" --streaming
+```
+
+For the delayed control use the same driver and guest script in a separate
+checkout of dev.50 with `--control`. That flag expects 12 repeats and does
+not switch the implementation. In the guest trials A wins. Separate
+three-process trials with controlled page delivery exercised either winner.
+This is a one-host, confirmed-block relay experiment. It does not establish
+zero repeats for different starting checkpoints, unbounded forks or native
+Bitcoin P2P.
 
 ## Retrieve the remaining blocks from a slow peer
 

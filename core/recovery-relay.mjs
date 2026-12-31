@@ -21,6 +21,24 @@ async function activeHeight(rpc, hash) {
   if (header.confirmations > 0 && await rpc('getblockhash', header.height) === hash) return header.height;
 }
 
+// The server stops at its first active match. A stale active checkpoint
+// must not hide a newer common parent when the tips differ. The other
+// entries are ordered newest first. A side branch keeps its paging cursor.
+async function rankCheckpoint(rpc, locator, checkpoint) {
+  const index = locator.indexOf(checkpoint);
+  if (index < 1 || index === locator.length - 2) return;
+  const height = await activeHeight(rpc, checkpoint);
+  if (height === undefined) return;
+  let low = index + 1, high = locator.length - 1;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if ((await rpc('getblockheader', locator[mid])).height > height) low = mid + 1;
+    else high = mid;
+  }
+  locator.splice(index, 1);
+  locator.splice(low - 1, 0, checkpoint);
+}
+
 // This file is a locator hint. Only Core can establish local chain membership.
 function checkpointFile(directory, scope, hosts) {
   const path = join(directory, 'relay-checkpoints.json');
@@ -148,6 +166,12 @@ export function recoveryPuller({rpc,hosts,fetchPage,fetchTip,graceMs=15_000,chec
     }
     await updateRecovery(sparse);
 
+    // Peers last seen at our current tip may have mined over the same
+    // missing prefix. Give only one of them the old locator at a time.
+    const shared = fetchTip && hosts.every(host => checkpoints.get(host) === sparse[0]);
+    const yieldPage = Symbol('yield to next peer');
+    const deferred = [];
+
     // A second import can join while the first refreshes the locator.
     async function drainImports() {
       let tail;
@@ -180,13 +204,18 @@ export function recoveryPuller({rpc,hosts,fetchPage,fetchTip,graceMs=15_000,chec
       catch (error) {
         if (signal?.aborted) throw new StaleLocatorError();
         if (row.tipChanges) throw error;
-        return {locator};
+        // The ordinary page can still use the locally ranked checkpoint.
       }
       // After a conflict, never silently downgrade to an unguarded retry.
-      if (row.tipChanges && !hint.guarded) throw new Error('Lost private tip guard');
-      row.tipBytes = (row.tipBytes ?? 0) + hint.bytes;
-      const id = hint.data;
-      if (id === locator[0] || await activeHeight(rpc, id) === undefined) return {locator};
+      if (row.tipChanges && !hint?.guarded) throw new Error('Lost private tip guard');
+      if (hint) row.tipBytes = (row.tipBytes ?? 0) + hint.bytes;
+      const id = hint?.data;
+      if (id === locator[0]) return {locator};
+      if (await activeHeight(rpc, id) === undefined) {
+        const checkpoint = checkpoints.get(row.host);
+        if (checkpoint && !sparse.includes(checkpoint)) await rankCheckpoint(rpc, locator, checkpoint);
+        return {locator};
+      }
       const index = locator.indexOf(id);
       if (index >= 0) locator.splice(index, 1);
       // Keep the fork cursor and every sparse fallback, including genesis.
@@ -221,6 +250,10 @@ export function recoveryPuller({rpc,hosts,fetchPage,fetchTip,graceMs=15_000,chec
         return await pageFor(row, controller.signal);
       } catch (error) {
         if (!row.tipChanges && !(controller.signal.aborted && error instanceof StaleLocatorError)) throw error;
+        if (controller.signal.reason === yieldPage) {
+          deferred.push(row);
+          return;
+        }
       } finally {
         waiting.delete(controller);
       }
@@ -232,11 +265,12 @@ export function recoveryPuller({rpc,hosts,fetchPage,fetchTip,graceMs=15_000,chec
       return pageFor(row);
     }
 
-    async function read(host) {
-      const row = {host,ok:false,received:0,accepted:0,staged:0,duplicate:0,bytes:0};
-      rows.set(host,row);
+    async function read(row) {
+      const {host} = row;
       try {
-        const {locator, page:{data,bytes}} = await fetch(row);
+        const reply = row.refreshed ? await pageFor(row) : await fetch(row);
+        if (!reply) return;
+        const {locator, page:{data,bytes}} = reply;
         row.bytes = bytes;
         if (Array.isArray(data?.blocks)) row.received = data.blocks.length;
         const work = queue.then(async ()=>{
@@ -271,15 +305,28 @@ export function recoveryPuller({rpc,hosts,fetchPage,fetchTip,graceMs=15_000,chec
     const pending = [];
     for (const [index,host] of order.entries()) {
       if (index > 0) await drainImports();
-      const task = read(host);
+      const row = {host,ok:false,received:0,accepted:0,staged:0,duplicate:0,bytes:0};
+      rows.set(host,row);
+      const task = read(row);
       pending.push(task);
       if (index+1 === order.length) break;
       let timer;
       try {
         await Promise.race([task,new Promise(resolve=>{ timer=setTimeout(resolve,graceMs); })]);
       } finally { clearTimeout(timer); }
+      if (shared) {
+        // Before headers, yield and retry after the other peers. Once a
+        // response has started, finish and account for it before asking
+        // another peer. The transport deadline still bounds that read.
+        for (const controller of waiting) controller.abort(yieldPage);
+        await task;
+      }
     }
     await Promise.all(pending);
+    for (const row of deferred) {
+      row.refreshed = true;
+      await read(row);
+    }
     file?.save(sparse[0], checkpoints, recovery?.pending);
     const sources = hosts.map(host=>rows.get(host));
     const healthy = order.filter(h=>rows.get(h).ok);

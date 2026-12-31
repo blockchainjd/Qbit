@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { createInterface } from 'node:readline';
@@ -10,7 +11,7 @@ import { start } from '../core/test-core.mjs';
 import { relayRpc } from '../core/relay-cli.mjs';
 import { blockBatch, locatorFor, verifyLab } from '../core/private-relay.mjs';
 import { recoveryPuller } from '../core/recovery-relay.mjs';
-import { listenTransport, PeerTipChangedError, requestBlocks, requestTip } from '../core/relay-transport.mjs';
+import { listenTransport, PeerTipChangedError, requestBlocks, requestTip, StaleLocatorError } from '../core/relay-transport.mjs';
 
 const id = hostname().slice(-1);
 const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
@@ -23,6 +24,29 @@ function sequence(blocks) {
   return sha(Buffer.concat(headers)).toString('hex');
 }
 
+// Measure bytes entering the response without consuming any on the
+// transport's behalf. Sample when the puller exhausts its grace.
+function observeBody(host, signal, request) {
+  return {
+    host: link.host,
+    forPeer: () => ({
+      get: (options, accept) => link.forPeer(host).get(options, reply => {
+        let bytes = 0;
+        const push = reply.push.bind(reply);
+        reply.push = (chunk, encoding) => {
+          bytes += chunk?.length ?? 0;
+          return push(chunk, encoding);
+        };
+        signal.addEventListener('abort', () => {
+          request.bytesAtGrace = bytes;
+          request.reading = reply.readableDidRead && !reply.complete && !reply.destroyed;
+        }, {once: true});
+        accept(reply);
+      }),
+    }),
+  };
+}
+
 async function run() {
   const node = await start('/bin/qbitd', '/data');
   const rpc = relayRpc('/data', node.port);
@@ -32,7 +56,7 @@ async function run() {
     return node.rpc('generatetoaddress', count, address);
   }
   const pages = [], submitted = [], probes = [], requests = [];
-  let armed, movement, control = false;
+  let armed, movement, hold, sample, control = false;
   // A can follow C, B follows A and C checks both peers.
   const hosts = id === 'A' ? link.remotes.slice(-1) : id === 'B' ? link.remotes.slice(0, 1) : link.remotes;
   const pull = recoveryPuller({
@@ -53,9 +77,11 @@ async function run() {
       requests.push(request);
       let page;
       try {
-        page = await requestBlocks(link, host, port, locator, signal, expectedTip);
+        const client = sample && requests.length === 1 ? observeBody(host, signal, request) : link;
+        page = await requestBlocks(client, host, port, locator, signal, expectedTip);
       } catch (error) {
         if (error instanceof PeerTipChangedError) request.changed = true;
+        if (error instanceof StaleLocatorError && signal?.aborted) request.cancelled = true;
         throw error;
       }
       const { anchor, anchorHeight, tip, blocks } = page.data;
@@ -69,9 +95,43 @@ async function run() {
     return { sync, pages: pages.splice(0), submissions: submitted.length, sequence: sequence(submitted.splice(0)),
       probes: probes.splice(0), requests: requests.splice(0) };
   }
-  const stop = await listenTransport({ link, port,
+  // Delay only the first page of the competing-miner trial. Tip probes
+  // and subsequent requests use the ordinary transport.
+  const observed = {
+    host: link.host,
+    createServer: handler => link.createServer((req, res) => {
+      if (hold && !hold.locator && req.socket.remoteAddress === hosts[0]) hold.response = res;
+      handler(req, res);
+    }),
+  };
+  const stop = await listenTransport({ link: observed, port,
     serveTip: async () => (await rpc('getblockchaininfo')).bestblockhash,
     async serve(locator) {
+      if (hold && !hold.locator) {
+        const { response } = hold;
+        hold.locator = locator;
+        const start = performance.now();
+        if (hold.streaming) {
+          // The authenticated handler still serializes the exact same page.
+          // Split its body after one byte, keeping the connection open.
+          const end = response.end.bind(response);
+          response.end = body => {
+            const bytes = Buffer.from(body);
+            hold.fullBytes = bytes.length;
+            response.write(bytes.subarray(0, 1));
+            const sent = performance.now();
+            setTimeout(() => {
+              hold.delayMs = Math.floor(performance.now() - sent);
+              hold.closedBeforeHeaders = !response.headersSent || response.destroyed;
+              end(bytes.subarray(1));
+            }, 19_000);
+          };
+        } else {
+          await once(response, 'close', { signal: AbortSignal.timeout(45_000) });
+          hold.delayMs = Math.floor(performance.now() - start);
+          hold.closedBeforeHeaders = response.destroyed && !response.headersSent;
+        }
+      }
       // Trigger the move only after the page request arrives, before the
       // server takes the snapshot that determines which blocks it can send.
       if (armed) {
@@ -110,6 +170,33 @@ async function run() {
         details = { mined: await mine(count) };
         break;
       }
+      case 'compete':
+      case 'outwork': {
+        assert.ok(command === 'compete' ? id === 'A' || id === 'B' : id === 'A');
+        const [block] = await mine(1);
+        const { previousblockhash: parent } = await rpc('getblockheader', block);
+        details = { mined: [block], parent };
+        break;
+      }
+      case 'hold-page':
+      case 'stream-page':
+        assert.ok(id === 'A' && !hold);
+        hold = { streaming: command === 'stream-page' };
+        break;
+      case 'held-page': {
+        assert.equal(hold.closedBeforeHeaders, !hold.streaming);
+        const { locator, delayMs, closedBeforeHeaders, fullBytes } = hold;
+        details = { locator, delayMs, closedBeforeHeaders, fullBytes };
+        hold = undefined;
+        break;
+      }
+      case 'forks':
+        details = { sides: [] };
+        for (const {hash, height, status} of await rpc('getchaintips')) {
+          if (status === 'active') continue;
+          details.sides.push({ hash, height, status, sequence: sequence([await rpc('getblock', hash, 0)]) });
+        }
+        break;
       case 'arm-sync':
       case 'arm-mine':
         assert.ok(id === 'B' && !armed && !movement);
@@ -125,13 +212,15 @@ async function run() {
         assert.equal(offline(), command === 'reconnect');
         execFileSync('/bin/ip', ['link', 'set', 'eth0', offline() ? 'up' : 'down']);
         break;
+      case 'stream-pull':
       case 'unconditional':
       case 'pull': {
         assert.ok(!offline());
         control = command === 'unconditional';
-        if (control) assert.equal(id, 'C');
+        sample = command === 'stream-pull';
+        if (control || sample) assert.equal(id, 'C');
         details = await download();
-        control = false;
+        control = sample = false;
         break;
       }
       case 'audit': {

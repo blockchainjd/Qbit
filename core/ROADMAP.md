@@ -17,9 +17,12 @@ C caught up from 16 to 241 and recognized B at 28 outside its sparse
 entries. Neither receiver downloaded a duplicate. In the [moving-tip
 trial](STABILITY.md#when-the-peer-advances-during-a-request), C avoided
 12 repeats and received only fresh blocks when B mined during the request.
-Next, finish the separate 24-hour receiver outage on its original build.
-Test simultaneous advances by two sources with a delayed reply. Keep the
-64-hash limit, account for every received body and bound retries per peer.
+With [two competing miners](STABILITY.md#two-miners-on-the-same-parent),
+C received both distinct blocks at 29 and downloaded 17–28 only once.
+Finish the separate 24-hour receiver outage on its original build. Next,
+repeat the fork trial with one stale checkpoint at C. Count every body
+by hash, including the losing block. Require zero repeats, no bodies
+on a settled poll, at most one retry per peer and at most 64 locator entries.
 
 - Compare each transfer with the active hashes already on disk. Report
   repeats even when Core discards them. Require an empty settled poll.
@@ -51,9 +54,11 @@ unattributed when its address label was removed on replay. The
 both confirmed outputs and wallet attribution across a clean restart.
 The [reorganization check](P2MR.md#follow-a-payment-across-a-reorganization)
 preserved receipt and change through reacceptance, reconfirmation and a
-restart. Next, restart while the payment is still unconfirmed. Require
-one pending transaction and no duplicate credit after mining. Keep
-consensus rules and witness assignments unchanged.
+restart. A [pending restart](P2MR.md#restart-with-a-pending-payment) also
+preserved a single payment before and after a reorganization. Next, repeat
+with mempool persistence disabled. Check the state before each wallet loads,
+after resubmission and after mining. Require one final credit and one fee.
+Keep consensus rules and witness assignments unchanged.
 
 ## P1 · Exercise migration and measure costs
 
