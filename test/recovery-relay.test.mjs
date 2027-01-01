@@ -18,12 +18,12 @@ const A = '10.20.0.1', B = '10.20.0.2', C = '10.20.0.3';
 const sha = b => createHash('sha256').update(b).digest();
 const idOf = b => sha(sha(b.subarray(0,80))).reverse().toString('hex');
 
-function branch(length,seed=1) {
+function branch(length,seed=1,shared=0) {
   const ids=[GENESIS], bodies=[null];
   for (let height=1; height<=length; ++height) {
     const raw = Buffer.alloc(81);
     Buffer.from(ids.at(-1),'hex').reverse().copy(raw,4);
-    raw.writeUInt32LE(seed,36);
+    raw.writeUInt32LE(height <= shared ? 1 : seed,36);
     raw.writeUInt32LE(height,76);
     ids.push(idOf(raw));
     bodies.push(raw.toString('hex'));
@@ -1154,4 +1154,139 @@ test('legacy tip replies retain the ordinary locator and expose repeated downloa
   })();
   assert.equal(stats.sources[0].ok, true);
   assert.deepEqual([stats.received, stats.accepted, stats.duplicate], [12, 0, 12]);
+});
+
+for (const [winner, offline] of [[A, false], [B, false], [A, true]]) {
+  const label = offline ? 'after a failed tip probe' : 'with ' + winner + ' winning';
+  test('competing miners share a prefix once ' + label, async t => {
+    t.mock.timers.enable({apis:['setTimeout']});
+    const target = receiver(branch(16));
+    const forks = new Map([[A, branch(30, 2, 28)], [B, branch(30)]]);
+    const pages = [];
+    const heights = new Map([[A, 16], [B, 16]]);
+    let delayed = false;
+    const poll = recoveryPuller({
+      rpc:target.rpc, hosts:[A,B], graceMs:10,
+      fetchTip(host) {
+        if (offline) throw new Error('tip probe unavailable');
+        return {...response(forks.get(host).ids[heights.get(host)]), guarded:true};
+      },
+      fetchPage(host, locator, signal) {
+        if (delayed && host === A && signal) {
+          delayed = false;
+          return new Promise((_, reject) => {
+            signal.addEventListener('abort', () => reject(new StaleLocatorError()), {once:true});
+          });
+        }
+        const reply = page(forks.get(host), locator, heights.get(host));
+        pages.push([host, reply.data.anchorHeight, reply.data.blocks.length]);
+        return reply;
+      },
+    });
+    assert.equal((await poll()).received, 0);
+    pages.length = 0;
+    delayed = true;
+    heights.set(A, 29).set(B, 29);
+    const pending = poll();
+    await expireGrace(t);
+    const tie = await pending;
+    assert.equal(tie.sources[0].refreshed, true);
+    assert.equal(tie.sources[0].tipBytes, offline ? undefined : 66);
+    assert.deepEqual(pages, [[B, 16, 13], [A, 28, 1]]);
+    assert.deepEqual([tie.received, tie.duplicate, tie.staged, tie.accepted], [14, 0, 1, 13]);
+    assert.equal(target.active.at(-1), forks.get(B).ids[29]);
+    assert.equal((await poll()).received, 0);
+    heights.set(winner, 30);
+    const decided = await poll();
+    assert.deepEqual([decided.received, decided.accepted, decided.duplicate], [1, 1, 0]);
+    assert.deepEqual(target.active, forks.get(winner).ids);
+    assert.equal((await poll()).received, 0);
+    assert.equal(new Set(target.submitted).size, 15);
+    assert.equal(target.submitted.length, 15);
+  });
+}
+
+test('a response already streaming at grace expiry finishes before the other miner gets a locator', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const target = receiver(branch(16));
+  const first = branch(29);
+  const other = branch(29, 2, 28);
+  const stream = Promise.withResolvers();
+  const requests = [];
+  let height = 16;
+  const pull = recoveryPuller({
+    rpc:target.rpc, hosts:[A, B], graceMs:10,
+    fetchTip:host => response((host === A ? first : other).ids[height]),
+    async fetchPage(host, locator) {
+      const result = page(host === A ? first : other, locator, height);
+      if (height === 29) {
+        requests.push([host, result.data.anchorHeight]);
+        if (host === A) await stream.promise;
+      }
+      return result;
+    },
+  });
+  assert.equal((await pull()).received, 0);
+  height = 29;
+  const pending = pull();
+  await expireGrace(t);
+  assert.deepEqual(requests, [[A, 16]]);
+  stream.resolve();
+  const result = await pending;
+  assert.deepEqual(requests, [[A, 16], [B, 28]]);
+  assert.deepEqual([result.received, result.duplicate, result.staged], [14, 0, 1]);
+  assert.deepEqual(target.submitted, [...first.ids.slice(17), other.ids[29]]);
+});
+
+test('an unavailable alternate releases the deferred peer once and preserves the last common checkpoint', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const target = receiver(branch(16));
+  const source = branch(29);
+  const requests = [];
+  let height = 16;
+  const pull = recoveryPuller({
+    rpc:target.rpc, hosts:[A,B], graceMs:10,
+    fetchTip:() => response(source.ids[height]),
+    fetchPage(host, locator, signal) {
+      if (height > 16) {
+        requests.push(host);
+        if (host === B) throw new Error('offline');
+        if (signal) return new Promise((_, reject) => {
+          signal.addEventListener('abort', () => reject(new StaleLocatorError()), {once:true});
+        });
+      }
+      return page(source, locator, height);
+    },
+  });
+  assert.equal((await pull()).received, 0);
+  height = 29;
+  const pending = pull();
+  await expireGrace(t);
+  const result = await pending;
+  assert.deepEqual(requests, [A,B,A]);
+  assert.deepEqual(result.sources.map(s => s.ok), [true, false]);
+  assert.deepEqual([result.accepted, result.duplicate], [13,0]);
+  assert.deepEqual(target.active, source.ids);
+});
+
+test('a checkpoint in a sparse gap still precedes older entries when the new fork starts there', async () => {
+  const target = receiver(branch(16));
+  const a = branch(29);
+  const b = branch(29, 2, 16);
+  let height = 16;
+  let sent;
+  const pull = recoveryPuller({
+    rpc:target.rpc, hosts:[A,B],
+    fetchTip:host => response((host === A ? a : b).ids[height]),
+    fetchPage(host, locator) {
+      if (host === B) sent = locator;
+      return page(host === A ? a : b, locator, height);
+    },
+  });
+  assert.equal((await pull()).received, 0);
+  height = 29;
+  const result = await pull();
+  const cursor = sent.indexOf(a.ids[16]);
+  assert.deepEqual(sent.slice(cursor - 1, cursor + 2), [a.ids[17], a.ids[16], a.ids[13]]);
+  assert.deepEqual([result.received, result.staged, result.duplicate], [26, 13, 0]);
 });

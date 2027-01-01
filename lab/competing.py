@@ -1,0 +1,152 @@
+"""Race two miners on the same parent while C is behind both of them."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import sys
+from threading import Barrier
+from time import monotonic_ns
+
+sys.dont_write_bytecode = True
+from cluster import Cluster, IPS, ROOT, digest, require, same
+from distant import audit, poll, sequence
+from refresh_trial import MODULES
+
+
+def compete(a, b, parent):
+    # Measure host command overlap. Guest clocks need not be synchronized.
+    barrier = Barrier(2)
+    origin = monotonic_ns()
+
+    def mine(vm):
+        barrier.wait(timeout=10)
+        start = monotonic_ns() - origin
+        row = vm.act('compete')
+        row['command_ns'] = [start, monotonic_ns() - origin]
+        require(row['parent'] == parent and row['height'] == 29 and row['mined'] == [row['tip']],
+                'wrong fork parent or height')
+        return row
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        left, right = workers.map(mine, (a, b))
+    starts, ends = zip(left['command_ns'], right['command_ns'])
+    require(max(starts) < min(ends), 'mining commands did not overlap')
+    require(left['tip'] != right['tip'] and left['chainwork'] == right['chainwork'], 'expected a tie')
+    return left, right
+
+
+def check_pages(row, expected, staged=0, repeats=0):
+    """Bind each delivered body to the expected branch and submission order."""
+    sync = row['sync']
+    pages = row['pages']
+    require(len(pages) == len(sync['sources']) == len(expected), 'unexpected number of pages')
+    ids = []
+    for page, (peer, chain, anchor) in zip(pages, expected):
+        suffix = chain[anchor + 1:]
+        source, = [s for s in sync['sources'] if s['host'] == IPS[peer]]
+        require(page['host'] == IPS[peer] and source['ok'] and source['bytes'] == page['bytes'] > 0,
+                'wrong source or size')
+        require(page['anchorHeight'] == anchor and page['anchor'] == chain[anchor] in page['locator']
+                and page['tip'] == chain[-1], 'unexpected fork anchor or tip')
+        require(page['count'] == source['received'] == len(suffix)
+                and page['sequence'] == sequence(suffix), 'wrong block header sequence')
+        ids.extend(suffix)
+    require(row['submissions'] == sync['received'] == len(ids) and row['sequence'] == sequence(ids),
+            'wrong submission count or order')
+    require(sync['duplicate'] == len(ids) - len(set(ids)) == repeats and sync['staged'] == staged
+            and sync['accepted'] == len(ids) - staged - repeats, 'wrong block disposition')
+    require(sync['bytes'] == sum(p['bytes'] for p in pages), 'wrong page byte count')
+
+
+def side(vm, block):
+    side_tip, = vm.act('forks')['sides']
+    require(side_tip['hash'] == block and side_tip['height'] == 29
+            and side_tip['status'] in ('valid-headers', 'valid-fork')
+            and side_tip['sequence'] == sequence([block]), 'missing side branch body')
+
+
+def run(args):
+    expected = json.loads((ROOT / 'evidence/v0.8/stability.json').read_bytes())['daemon_sha256']
+    require(digest(args.binary) == expected, 'expected the pinned offline daemon')
+    modules = [*MODULES, 'lab/refresh_trial.py', 'lab/distant.py']
+    with Cluster(args.tools, args.binary, 'lab/distant-guest.mjs', modules, args.report) as lab:
+        require(lab.daemon == expected, 'daemon changed before launch')
+        a, b, c = [lab.boot(name) for name in 'ABC']
+        initial = lab.ready(a)
+        same(initial, lab.ready(b))
+        same(initial, lab.ready(c))
+        require(initial['height'] == initial['pending'] == 0, 'expected empty labs')
+        shared = [initial['tip'], *a.act('seed')['mined']]
+        poll(b, shared, 0, 16)
+        poll(c, shared, 0, 16, 16)
+        audit(c, shared, 16)
+        shared.extend(a.act('advance')['mined'])
+        poll(b, shared, 16, 28)
+
+        left, right = compete(a, b, shared[-1])
+        winner = shared + left['mined']
+        loser = shared + right['mined']
+        same(left, a.act('stream-page' if args.streaming else 'hold-page'))
+        first = c.act('stream-pull' if args.streaming else 'pull')
+        held = a.act('held-page')
+        original, alternate, *retries = first['requests']
+        require(original['locator'] == held['locator'] and original['locator'][0] == shared[16]
+                and original['host'] == IPS['A'] and alternate['host'] == IPS['B'],
+                'wrong initial requests')
+        if args.streaming:
+            require(not retries and not held['closedBeforeHeaders'] and held['delayMs'] > 15_000
+                    and held['fullBytes'] == first['pages'][0]['bytes'] > 1
+                    and original['reading'] and original['bytesAtGrace'] == 1
+                    and alternate['locator'][0] == winner[-1], 'expected an uninterrupted split response')
+            check_pages(first, [('A', winner, 16), ('B', loser, 28)], staged=1)
+            order = [('A', winner, 29), ('B', loser, 29)]
+            side(c, loser[-1])
+        else:
+            retry, = retries
+            require(held['closedBeforeHeaders'] and held['delayMs'] > 0 and original['cancelled']
+                    and alternate['locator'][0] == shared[16] and retry['host'] == IPS['A']
+                    and retry['locator'][0] == loser[-1] and first['sync']['sources'][0]['refreshed'],
+                    'expected A cancellation and a fresh locator after B won the race')
+            check_pages(first, [('B', loser, 16), ('A', winner, 16 if args.control else 28)],
+                        staged=1, repeats=12 if args.control else 0)
+            order = [('B', loser, 29), ('A', winner, 29)]
+            side(c, winner[-1])
+        same(left if args.streaming else right, first)
+        idle = c.act('pull')
+        same(first, idle)
+        check_pages(idle, order)
+
+        extension = a.act('outwork')
+        require(extension['parent'] == winner[-1] and extension['chainwork'] > right['chainwork'],
+                'expected A to extend its branch')
+        winner.extend(extension['mined'])
+        adopted = c.act('pull')
+        same(extension, adopted)
+        check_pages(adopted, order)
+        side(c, loser[-1])
+        rejoined = b.act('pull')
+        same(extension, rejoined)
+        check_pages(rejoined, [('A', winner, 28)], staged=1)
+        side(b, loser[-1])
+
+        check_pages(a.act('pull'), [('C', winner, 30)])
+        poll(b, winner, 30, 30)
+        poll(c, winner, 30, 30, 30)
+        final = audit(c, winner, 30)
+        for vm in (a, b, c):
+            row = final if vm is c else audit(vm, winner)
+            same(final, row)
+            require(row['utxoHash'] == final['utxoHash'], 'UTXO mismatch')
+            same(row, vm.act('halt'))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('tools', type=Path)
+    parser.add_argument('binary', type=Path)
+    parser.add_argument('report', type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--streaming', action='store_true', help='delay A after one response body byte')
+    mode.add_argument('--control', action='store_true', help='require 12 repeated bodies from the prior relay')
+    run(parser.parse_args())
+    print('PASS', parser.prog)

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkAccounting, checkAttribution } from '../core/check-address-restart.mjs';
+import { checkAccounting, checkAttribution, checkOutput } from '../core/check-address-restart.mjs';
 
 // Two possible wallet roles for the same witness-v2 fixture. No daemon or keys.
 const address = 'qbcrt1zqqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0ssn39dp';
@@ -51,6 +51,26 @@ for (const isChange of [false, true]) {
         { confirmations: tip ? 0 : 1 }, { details: [...entry.details, ...entry.details] }]) {
         assert.throws(() => check({}, {}, bad));
       }
+    }
+  });
+}
+
+for (const confirmed of [false, true]) {
+  test(`a restarted wallet must expose exactly one original ${confirmed ? 'confirmed' : 'pending'} output`, () => {
+    const entry = { txid: 'original', hex: '0102' };
+    const out = { ...output, n: 1, value: 12 };
+    const tx = { ...entry, vout: [out] };
+    const coin = { txid: entry.txid, vout: 1, amount: 12, confirmations: Number(confirmed),
+      address, scriptPubKey: hex };
+    const check = (coins, fields) => checkOutput(coins, { ...entry, ...fields }, tx, 12, confirmed);
+    assert.equal(check([coin]), out);
+    assert.throws(() => check([]));
+    assert.throws(() => check([coin, coin]));
+    assert.throws(() => check([coin], { txid: 'different' }));
+    assert.throws(() => check([coin], { hex: '0103' }));
+    for (const bad of [{ txid: 'other' }, { vout: 0 }, { amount: 24 }, { address: bitcoin },
+      { scriptPubKey: '00' }, { confirmations: Number(!confirmed) }]) {
+      assert.throws(() => check([{ ...coin, ...bad }]));
     }
   });
 }

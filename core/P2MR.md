@@ -88,3 +88,25 @@ and output identities, scripts, labels, ownership and one 2,910 sat fee.
 After the wallet node restarts, both wallets are locked and the old
 confirmation is still inactive. This tests QBIT only. It does not test
 a conflicting replacement transaction or Bitcoin P2MR spending.
+
+## Restart with a pending payment
+
+```sh
+node core/check-address-restart.mjs bin/qbitd-lab "$EXPECTED_SHA256" --pending
+```
+
+This mode adds two clean daemon restarts to the reorganization check.
+
+| Height | State on restart | Mempool before loading wallets and after each load |
+| --- | --- | --- |
+| 101 | First confirmation pending | The original transaction once |
+| 103 | Block 102 displaced by the higher-work branch | The same transaction once |
+| 104 | Reconfirmed on the winning branch | Empty |
+
+The check waits for mempool replay with no wallets loaded, then loads
+the locked sender and receiver separately. It compares the signed bytes,
+output identities, ownership, scripts, labels, balances and fee across
+restarts. QBIT shows both unconfirmed outputs as pending. At 104 the
+receiver has one payment of 12 and the sender has 37.99997090 in change,
+with a single fee of 2,910 sat. This uses a persisted mempool. Recovery
+after an abrupt power loss or without a mempool file is a separate test.
