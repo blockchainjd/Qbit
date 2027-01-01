@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import { checkAccounting, checkAttribution, checkOutput, checkWalletLoad } from '../core/check-address-restart.mjs';
 
@@ -128,3 +129,74 @@ for (const confirmed of [false, true]) {
     }
   });
 }
+
+// Exercise the host verifier without starting a VM or needing any real wallet.
+function trial(syncPending) {
+  const payment = { txid: 'a'.repeat(64), input: 'b'.repeat(64), signedSha256: 'c'.repeat(64),
+    receiveVout: 1, changeVout: 0, receiveSats: 1_200_000_000, changeSats: 3_799_997_090, feeSats: 2910 };
+  const ledger = height => ({ height, tip: String(height % 10).repeat(64),
+    utxoHash: String(height % 10 + 1).repeat(64), verified: true, noDump: true });
+  const ready = (boot, height) => ({ ...ledger(height), id: 'A', event: 'ready', boot, wallets: 0,
+    size: 0, sequence: 1, core: 320100, node: 'v24.0.0' });
+  const cut = boot => ({ id: 'A', event: 'power-cut', boot, status: -9 });
+  function observation(boot, event, confirmations, sequence, guestSync) {
+    const size = 1 - confirmations;
+    const loads = ['recover', 'reopen'].includes(event)
+      ? ['sender', 'receiver'].map(name => ({ name, locked: true, size, sequence })) : undefined;
+    return { id: 'A', event, boot, ...ledger(101 + confirmations), sequence, size, loads, guestSync,
+      networkactive: false, connections: 0, lockedWallets: 2, payment: { ...payment },
+      confirmations, changeConfirmations: confirmations };
+  }
+  return {
+    start: ready('one', 0),
+    sent: observation('one', syncPending ? 'send-sync' : 'send', 0, 2, syncPending),
+    firstCut: cut('one'),
+    cold: ready('two', 101),
+    recovered: observation('two', 'recover', 0, 2, false),
+    confirmed: observation('two', 'confirm', 1, 3, true),
+    secondCut: cut('two'),
+    final: ready('three', 102),
+    reopened: observation('three', 'reopen', 1, 1, false),
+    halt: { id: 'A', event: 'halt', boot: 'three', daemonStopped: true },
+  };
+}
+
+function rejectChanges(changes) {
+  const cases = [false, true].flatMap(sync => [null, ...changes].map(change => {
+    const trace = trial(sync);
+    change?.(trace);
+    return [sync, Object.values(trace)];
+  }));
+  const result = execFileSync('python3', ['-B', 'test-support/wallet-cut.py'], {
+    cwd: new URL('../', import.meta.url), input: JSON.stringify(cases), encoding: 'utf8', timeout: 10_000,
+  });
+  const expected = ['accepted', ...changes.map(() => 'rejected')];
+  assert.deepEqual(result.trim().split('\n'), [...expected, ...expected]);
+}
+
+test('wallet power loss requires two SIGKILLs and three boots on matching ledgers', () => {
+  rejectChanges([
+    t => { t.firstCut.status = 0; }, t => { t.secondCut.status = -15; }, t => { t.final.boot = 'two'; },
+    t => { t.sent.guestSync = !t.sent.guestSync; }, t => { t.confirmed.guestSync = false; },
+    t => { t.cold.utxoHash = 'd'.repeat(64); }, t => { t.reopened.tip = 'd'.repeat(64); },
+    t => { t.recovered.networkactive = true; }, t => { t.final.verified = false; }, t => { delete t.halt; },
+  ]);
+});
+
+test('only a locked wallet may restore the pending payment once after power loss', () => {
+  rejectChanges([
+    t => { t.sent.noDump = false; }, t => { t.cold.size = 1; }, t => { t.cold.wallets = 1; },
+    t => { t.recovered.loads[0].locked = false; }, t => { t.recovered.loads[0].size = 0; },
+    t => { t.recovered.loads[1].size = 2; }, t => { t.recovered.loads[1].sequence++; },
+    t => { t.recovered.lockedWallets = 1; }, t => { t.confirmed.sequence++; }, t => { t.reopened.size = 1; },
+  ]);
+});
+
+test('a second cut must preserve the same signed bytes, payment, change and single confirmation', () => {
+  rejectChanges([
+    t => { t.recovered.payment.signedSha256 = 'f'.repeat(64); }, t => { t.reopened.payment.txid = 'e'.repeat(64); },
+    t => { t.recovered.payment.changeVout = 1; }, t => { t.reopened.payment.feeSats++; },
+    t => { t.confirmed.confirmations = 0; }, t => { t.reopened.changeConfirmations = 2; },
+    t => { for (const row of Object.values(t)) if (row.payment) row.payment.receiveSats *= 2; },
+  ]);
+});

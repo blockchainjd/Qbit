@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { readFileSync, unlinkSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { createInterface } from 'node:readline';
 import { loadLink } from '../link.mjs';
@@ -59,7 +59,8 @@ async function run() {
   let armed, movement, hold, sample, control = false;
   // A can follow C, B follows A and C checks both peers.
   const hosts = id === 'A' ? link.remotes.slice(-1) : id === 'B' ? link.remotes.slice(0, 1) : link.remotes;
-  const pull = recoveryPuller({
+  const checkpoint = '/data/regtest/relay-checkpoints.json';
+  const openPuller = () => recoveryPuller({
     hosts,
     checkpointDir: '/data/regtest', checkpointScope: JSON.stringify([link.host, port]),
     rpc(method, ...args) {
@@ -90,6 +91,7 @@ async function run() {
       return page;
     },
   });
+  let pull = openPuller();
   async function download() {
     const sync = await pull();
     return { sync, pages: pages.splice(0), submissions: submitted.length, sequence: sequence(submitted.splice(0)),
@@ -213,6 +215,13 @@ async function run() {
         assert.equal(offline(), command === 'reconnect');
         execFileSync('/bin/ip', ['link', 'set', 'eth0', offline() ? 'up' : 'down']);
         break;
+      case 'lose-checkpoints':
+        assert.equal(id, 'C');
+        unlinkSync(checkpoint);
+        assert.throws(() => readFileSync(checkpoint), {code:'ENOENT'});
+        pull = openPuller();
+        details = { checkpointMissing: true };
+        break;
       case 'stream-pull':
       case 'unconditional':
       case 'pull': {
@@ -230,7 +239,7 @@ async function run() {
         const { hash_serialized_3: utxoHash } = await node.rpc('gettxoutsetinfo', 'hash_serialized_3');
         details = { verified, utxoHash, sparse: await locatorFor(rpc) };
         if (id === 'C') {
-          const { peers, tip } = JSON.parse(readFileSync('/data/regtest/relay-checkpoints.json'));
+          const { peers, tip } = JSON.parse(readFileSync(checkpoint));
           details.checkpoint = { peers, tip };
         }
         break;

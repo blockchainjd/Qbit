@@ -21,9 +21,11 @@ With [two competing miners](STABILITY.md#two-miners-on-the-same-parent),
 C received both distinct blocks at 29 and downloaded 17–28 only once.
 This also held when C last saw A at 16 and B at 4. The separate
 [day-long outage](STABILITY.md#observe-a-receiver-outage) on dev.49 passed
-ledger replay with an independent guest journal. Next, restart C with a
-missing checkpoint for one source while the miners compete. Count each
-body by hash, including the losing block. Require zero repeats, empty
+ledger replay with an independent guest journal. With one hint missing
+or the entire file lost, C received just 14 distinct blocks in the race.
+Next, interrupt C after it stores both siblings but before either miner
+extends its branch. Check whether a restart triggers another download of
+the inactive sibling. Count bodies by hash. Require zero repeats, empty
 settled polls, at most one retry per peer and at most 64 locator entries.
 
 - Compare each transfer with the active hashes already on disk. Report
@@ -59,9 +61,12 @@ preserved receipt and change through reacceptance, reconfirmation and a
 restart. A [pending restart](P2MR.md#restart-with-a-pending-payment) also
 preserved a single payment before and after a reorganization. With the
 [saved pool removed](P2MR.md#restart-without-the-saved-mempool), either
-locked wallet restored the original transaction in its trial. Next, repeat
-after an unclean stop and check the state before each wallet loads, after
-recovery and after mining. Require one final credit and one fee.
+locked wallet restored the original transaction in its trial. The
+[power-loss trial](P2MR.md#recover-after-a-guest-power-cut) checks
+the sender first with no saved pool, then checks both wallets again
+after confirmation. Next, reverse the loading order after a cut and
+test recovery when a competing branch displaces the confirmation.
+Require one final credit and one fee.
 Keep consensus rules and witness assignments unchanged.
 
 ## P1 · Exercise migration and measure costs

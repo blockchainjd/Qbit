@@ -76,17 +76,32 @@ def run(args):
         same(initial, lab.ready(b))
         same(initial, lab.ready(c))
         require(initial['height'] == initial['pending'] == 0, 'expected empty labs')
-        # Let C learn two genuine peer checkpoints without editing its cache.
+        # A peer still at genesis leaves a null hint in the saved file.
         start = 4 if args.unequal else 16
         shared = [initial['tip'], *a.act('partial-seed' if args.unequal else 'seed')['mined']]
-        poll(b, shared, 0, start)
-        poll(c, shared, 0, start, start)
+        if not args.missing_peer:
+            poll(b, shared, 0, start)
+        poll(c, shared, 0, start, 0 if args.missing_peer else start)
         if args.unequal:
             shared.extend(a.act('advance')['mined'])
             poll(c, shared, start, 16, start)
-        audit(c, shared, start)
+        before = audit(c, shared, None if args.missing_peer else start)
+        if args.missing_peer:
+            expected_peers = [[IPS['A'], shared[16]], [IPS['B'], None]]
+            require(before['checkpoint'] == dict(peers=expected_peers, tip=shared[16]), 'expected only A on disk')
+            same(before, c.act('halt'))
+            c = lab.boot('C')
+            same(before, lab.ready(c, restored=True))
+            restored = audit(c, shared)
+            require(restored['offline'] and restored['checkpoint'] == before['checkpoint']
+                    and restored['utxoHash'] == before['utxoHash'], 'C did not restore the partial state')
+            require(not c.act('reconnect')['offline'], 'C stayed offline')
+        elif args.missing:
+            lost = c.act('lose-checkpoints')
+            same(before, lost)
+            require(lost['checkpointMissing'], 'C still has its checkpoint file')
         shared.extend(a.act('advance')['mined'])
-        poll(b, shared, start, 28)
+        poll(b, shared, 0 if args.missing_peer else start, 28)
 
         left, right = compete(a, b, shared[-1])
         winner = shared + left['mined']
@@ -156,11 +171,14 @@ if __name__ == '__main__':
     parser.add_argument('tools', type=Path)
     parser.add_argument('binary', type=Path)
     parser.add_argument('report', type=Path)
-    parser.add_argument('--unequal', action='store_true', help='start C with A at 16 and B at 4')
+    layout = parser.add_mutually_exclusive_group()
+    layout.add_argument('--missing-peer', action='store_true', help='reboot C with no hint for B')
+    layout.add_argument('--missing', action='store_true', help='discard the entire hint file and restart the receiver puller')
+    layout.add_argument('--unequal', action='store_true', help='start C with A at 16 and B at 4')
     parser.add_argument('--streaming', action='store_true', help='delay A after one response body byte')
     parser.add_argument('--control', action='store_true', help='expect 12 repeats on the historical relay')
     args = parser.parse_args()
-    if args.control and args.streaming != args.unequal:
-        parser.error('use --control alone for dev.50 or with --unequal --streaming for dev.51')
+    if args.control and args.streaming != (args.unequal or args.missing or args.missing_peer):
+        parser.error('use --control alone for dev.50 or --streaming with --unequal (dev.51) or --missing/--missing-peer (dev.52)')
     run(args)
     print('PASS', parser.prog)

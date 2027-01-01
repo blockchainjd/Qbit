@@ -1206,7 +1206,8 @@ for (const [winner, offline] of [[A, false], [B, false], [A, true]]) {
   });
 }
 
-for (const [a, b] of [[16, 16], [16, 4], [4, 16], [4, 10]]) {
+for (const [a, b] of [[16, 16], [16, 4], [4, 16], [4, 10],
+  [16, null], [null, 16], [null, null], ['truncated', null]]) {
   test(`a streaming page finishes before the other miner gets a locator (checkpoints ${a}/${b})`, async t => {
     t.mock.timers.enable({apis:['setTimeout']});
     const target = receiver(branch(16));
@@ -1214,10 +1215,13 @@ for (const [a, b] of [[16, 16], [16, 4], [4, 16], [4, 10]]) {
     const other = branch(29, 2, 28);
     const stream = Promise.withResolvers();
     const requests = [];
+    const restart = a === null || b === null;
+    const checkpointDir = restart ? mkdtempSync(join(tmpdir(), 'qbit-race-')) : undefined;
+    if (restart) t.after(() => rmSync(checkpointDir, {recursive:true, force:true}));
     let racing = false;
     const height = host => racing ? 29 : host === A ? a : b;
     const pull = recoveryPuller({
-      rpc:target.rpc, hosts:[A, B], graceMs:10,
+      checkpointDir, rpc:target.rpc, hosts:[A, B], graceMs:10,
       fetchTip:host => response((host === A ? first : other).ids[height(host)]),
       async fetchPage(host, locator) {
         const result = page(host === A ? first : other, locator, height(host));
@@ -1228,9 +1232,19 @@ for (const [a, b] of [[16, 16], [16, 4], [4, 16], [4, 10]]) {
         return result;
       },
     });
-    const initial = await pull();
-    assert.ok(initial.sources.every(s => s.ok));
-    assert.equal(initial.received, 0);
+    if (restart) {
+      const file = join(checkpointDir, 'relay-checkpoints.json');
+      if (a === 'truncated') writeFileSync(file, '{"version":', {mode:0o600});
+      else if (a || b) {
+        const tip = first.ids[16];
+        writeFileSync(file, JSON.stringify({version:1, genesis:GENESIS, scope:'', tip,
+          peers:[[A, a && tip], [B, b && tip]]}), {mode:0o600});
+      }
+    } else {
+      const initial = await pull();
+      assert.ok(initial.sources.every(s => s.ok));
+      assert.equal(initial.received, 0);
+    }
     racing = true;
     const pending = pull();
     await expireGrace(t);

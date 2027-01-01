@@ -108,8 +108,8 @@ the locked sender and receiver separately. It compares the signed bytes,
 output identities, ownership, scripts, labels, balances and fee across
 restarts. QBIT shows both unconfirmed outputs as pending. At 104 the
 receiver has one payment of 12 and the sender has 37.99997090 in change,
-with a single fee of 2,910 sat. This uses a persisted mempool. Recovery
-after an abrupt power loss remains open.
+with a single fee of 2,910 sat. This uses a persisted mempool. The
+[guest power cut](#recover-after-a-guest-power-cut) tests a separate path.
 
 ## Restart without the saved mempool
 
@@ -130,3 +130,31 @@ The winning chain at 104 and the final restart show one 12-unit payment,
 one change output of 37.99997090, a single 2,910 sat fee and an empty
 pool. This covers loss of the saved pool in isolation. It does not
 exercise wallet file loss, disabled persistence or a crash during a write.
+
+## Recover after a guest power cut
+
+Run the [wallet trial](../lab/wallet_cut.py) from a Linux host with the
+[isolated VM tools](STABILITY.md) and the pinned offline daemon. Give each
+run a new report path. The VM has no peers. It uses a temporary ext4 disk,
+two disposable wallets and valueless regtest coins.
+
+```sh
+python3 -B lab/wallet_cut.py "$TOOLS" "$OFFLINE_DAEMON" "$CUT_REPORT"
+python3 -B lab/wallet_cut.py "$TOOLS" "$OFFLINE_DAEMON" "$SYNC_REPORT" --sync-pending
+```
+
+Both runs flush the funded chain before sending. At height 101 the host
+kills QEMU after observing the pending transaction. Only the second run
+requests an additional guest filesystem sync between payment and cut.
+On the same disk the node starts with no wallets, no mempool dump and
+an empty pool. Loading the locked sender restores the original signed
+transaction. Loading the receiver leaves the pool at one entry. The
+host never submits a transaction.
+
+After mining block 102 and syncing the guest, the host kills QEMU again.
+The third boot must preserve the tip and UTXO digest, both output
+identities, one payment of 12, change of 37.99997090 and one fee of
+2,910 sat. Both wallets must stay locked and the pool must stay empty.
+The host disk stays powered. A missing explicit sync does not prove
+which writes reached storage. The trial does not interrupt an in-flight
+wallet write or test physical device caches.
