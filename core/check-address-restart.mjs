@@ -95,7 +95,7 @@ export async function checkWalletLoad(rpc, pendingTx, recoverFirst) {
   }
 }
 
-async function snapshot(rpc, { txid, change, source, target, fee, tx }, tip) {
+export async function snapshot(rpc, { txid, change, source, target, fee, tx }, tip) {
   const confirmed = tip !== undefined;
   assert.deepEqual(await rpc('getrawmempool'), confirmed ? [] : [txid]);
   if (confirmed) {
@@ -133,6 +133,34 @@ async function snapshot(rpc, { txid, change, source, target, fee, tx }, tip) {
   }
   return { receive: await inspect(receiver, sender, false, payment),
     change: await inspect(sender, receiver, true, change) };
+}
+
+export async function sendPayment(rpc, beforeSend) {
+  async function create(name) {
+    const secret = randomBytes(32).toString('hex');
+    await rpc('createwallet', name, false, true, secret);
+    const wallet = rpc.wallet(name);
+    await wallet('walletpassphrase', secret, 120);
+    const address = await wallet('getnewqbitaddress', name);
+    await wallet('walletlock');
+    return { wallet, address, secret };
+  }
+  const { wallet, address: source, secret } = await create('sender');
+  const { address: target } = await create('receiver');
+  const { address: miner } = await rpc('decodescript', '0014' + randomBytes(20).toString('hex'));
+  await rpc('generatetoaddress', 1, source);
+  await rpc('generatetoaddress', 100, miner);
+  await rpc('syncwithvalidationinterfacequeue');
+  await beforeSend?.();
+  await wallet('walletpassphrase', secret, 120);
+  const { sent, txid, change, fee } = await wallet('sendqbit', target, payment, 2);
+  await wallet('walletlock');
+  assert.equal(sent, true);
+  assert.ok(change > 0 && fee > 0);
+  assert.equal(sats(payment) + sats(change) + sats(fee), sats(50));
+  const tx = await rpc('getrawtransaction', txid, true);
+  assert.equal(tx.txid, txid);
+  return { miner, expected: { txid, change, source, target, fee, tx } };
 }
 
 async function displace(rpc, peer, tip, miner) {
@@ -193,30 +221,8 @@ async function run(binary, binarySha256, mode) {
       daemonRestarts++;
     }
     assert.equal(version, 320100);
-    async function create(name) {
-      const secret = randomBytes(32).toString('hex');
-      await rpc('createwallet', name, false, true, secret);
-      const wallet = rpc.wallet(name);
-      await wallet('walletpassphrase', secret, 120);
-      const address = await wallet('getnewqbitaddress', name);
-      await wallet('walletlock');
-      return { wallet, address, secret };
-    }
-    const { wallet, address: source, secret } = await create('sender');
-    const { address: target } = await create('receiver');
-    const { address: miner } = await rpc('decodescript', '0014' + randomBytes(20).toString('hex'));
-    await rpc('generatetoaddress', 1, source);
-    await rpc('generatetoaddress', 100, miner);
-    await rpc('syncwithvalidationinterfacequeue');
-    await wallet('walletpassphrase', secret, 120);
-    const { sent, txid, change, fee } = await wallet('sendqbit', target, payment, 2);
-    await wallet('walletlock');
-    assert.equal(sent, true);
-    assert.ok(change > 0 && fee > 0);
-    assert.equal(sats(payment) + sats(change) + sats(fee), sats(50));
-    const tx = await rpc('getrawtransaction', txid, true);
-    assert.equal(tx.txid, txid);
-    const expected = { txid, change, source, target, fee, tx };
+    const { miner, expected } = await sendPayment(rpc);
+    const { tx, change, fee } = expected;
     const pendingHeights = [];
     const firstWallets = [];
     async function checkPending(first) {

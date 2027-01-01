@@ -6,7 +6,7 @@ This is a private regtest checkpoint. Use the same offline `qbitd-lab` and pinne
 node core/recovery-relay.mjs --datadir "$HOME/qbit-wallet-lab" --link "$HOME/qbit-link" --interval 10
 ```
 
-The HTTP block format, legacy paired links, TLS 1.3 identities and Core validation rules are unchanged. A pull gives the preferred source up to 15 seconds before starting another request. An unavailable source falls back to the next peer. Once a page updates Core the next request advertises the new local tip, including a valid prefix preceding a rejected block. The relay tracks lagging and competing branches in memory. The command also [saves locator hints](#restart-the-receiver-at-height-33) for the next startup. Peers that [share the current checkpoint](#two-miners-on-the-same-parent) use ordered page reads with tip probing enabled. Other requests can still overlap after the grace period. Concurrent callers share a single round.
+The HTTP block format, legacy paired links, TLS 1.3 identities and Core validation rules are unchanged. A pull gives the preferred source 15 seconds to start a response. An unavailable source falls back to the next peer. Once a page updates Core the next request advertises the new local tip, including a valid prefix preceding a rejected block. The relay tracks lagging and competing branches in memory. The command also [saves locator hints](#restart-the-receiver-at-height-33) for the next startup. With tip probing and a checkpoint directory, [page reads stay ordered](#two-miners-on-the-same-parent) even when the file is missing. A response already in progress may use the remaining transport deadline. Concurrent callers share a single round.
 
 The process reports each source separately. If a previously verified daemon restarts, the follower closes its listener, reloads the local cookie and requires the original chain, genesis, version, wallet capability and disabled P2P checks to succeed before serving again. The first startup requires a working local node. Use Ctrl+C to stop.
 
@@ -507,8 +507,11 @@ then sent the shared blocks again. The receiver now orders an older active
 checkpoint by height when the peer tip is unknown or its probe fails.
 A stored side branch keeps its own cursor. Only Core selects the best chain.
 
-With tip probing enabled, the receiver asks one peer at a time once it
-has checkpoints for at least two peers at the start of the round. At the
+The recovery command uses tip probes and reads one page at a time.
+It rebuilds missing hints from verified responses. Losing one or both
+hints used to enable parallel reads of the same blocks. In-memory callers
+with tip probing and no checkpoint directory still allow overlapping reads
+until they have at least two peer cursors at the start of a round. At the
 15-second grace deadline a request still waiting for headers yields to the
 next peer and gets one retry after the other reads. If the response has
 started, the receiver waits for it to finish or hit the transport deadline
@@ -519,6 +522,8 @@ getting the same stale locator before the first page has been checked.
 | --- | --- | --- | ---: | ---: |
 | Previous receiver, delayed A | 17–29B | 17–29A | 12 | 13,540 |
 | dev.51, unequal checkpoints, A streaming | 17–29B | 17–29A | 12 | 13,540 |
+| dev.52, file missing, A streaming | 17–29B | 17–29A | 12 | 13,540 |
+| File missing, A streaming | 17–29A | 29B | 0 | 7,552 |
 | Ordered reads, delayed A | 17–29B | 29A | 0 | 7,552 |
 | Ordered reads, A already streaming | 17–29A | 29B | 0 | 7,552 |
 
@@ -535,6 +540,13 @@ python3 -B lab/competing.py "$TOOLS" "$OFFLINE_DAEMON" "$DELAYED_REPORT"
 python3 -B lab/competing.py "$TOOLS" "$OFFLINE_DAEMON" "$STREAM_REPORT" --streaming
 ```
 
+Use `--missing` to remove the disposable guest's hint file at height 16
+and create a fresh puller. The Core data directory stays intact. For the
+control, run this driver and guest script against the dev.52 relay with
+`--missing --streaming --control`. With `--missing-peer`, B is still at
+genesis when C saves its hints. C boots again on the same disk and checks
+its ledger and the empty B entry offline before the race.
+
 Add `--unequal` to either command to start the race with checkpoints
 16 and 4. For the streaming control, use the same driver and guest
 script in a separate checkout of dev.51 with `--unequal --streaming --control`.
@@ -543,8 +555,7 @@ checkout of dev.50 with `--control`. That flag expects 12 repeats and does
 not switch the implementation. In the guest trials A wins. Separate
 three-process trials with controlled page delivery exercised either winner.
 This is a one-host, confirmed-block relay experiment. It does not establish
-zero repeats with missing checkpoints, unbounded forks or native
-Bitcoin P2P.
+zero repeats for arbitrary forks, a lost block database or native Bitcoin P2P.
 
 ## Retrieve the remaining blocks from a slow peer
 

@@ -166,10 +166,10 @@ export function recoveryPuller({rpc,hosts,fetchPage,fetchTip,graceMs=15_000,chec
     }
     await updateRecovery(sparse);
 
-    // Different saved tips can still lead to the same missing blocks.
-    // Once two peers have cursors, finish one page before handing out
-    // the next locator. Keep parallel discovery on an unseeded receiver.
-    const ordered = fetchTip && checkpoints.size >= 2;
+    // Missing hints do not mean the next peer has disjoint blocks.
+    // A persistent receiver must finish or yield the first page even
+    // when it could not restore any cursors from disk.
+    const ordered = fetchTip && (file !== null || checkpoints.size >= 2);
     const yieldPage = Symbol('yield to next peer');
     const deferred = [];
 
