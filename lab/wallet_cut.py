@@ -23,7 +23,7 @@ FILES = [*MODULES, 'lab/wallet_cut.py', 'lab/archive.py', 'lab/native-init.sh', 
          'lab/accept.py', 'lab/mesh.py', 'lab/payer_exit.py', 'lab/receive.py', 'lab/partition.py']
 
 
-def prepare(work, tools, binary, expected):
+def prepare(work, tools, binary, expected, receiver_first=False):
     # Pack only one guest. No TLS keys, peer or pre-populated data directory.
     root = work / 'overlay'
     (root / 'bin').mkdir(parents=True)
@@ -44,6 +44,8 @@ def prepare(work, tools, binary, expected):
     (root / 'init').chmod(0o755)
     (root / 'identity').write_text('A')
     (root / 'ip').write_text(IPS['A'])
+    if receiver_first:
+        (root / 'receiver-first').touch()
     with (work / 'A.cpio').open('xb') as out, (tools / 'base.cpio').open('rb') as base:
         shutil.copyfileobj(base, out)
         archive(root, out)
@@ -82,7 +84,8 @@ def exercise(work, tools, disk, sync_pending):
     return events
 
 
-def verify(events, sync_pending):
+def verify(events, sync_pending, receiver_first=False):
+    require(type(receiver_first) is bool, 'invalid wallet order')
     start, sent, cut1, cold, recovered, confirmed, cut2, final, reopened, halt = events
     require([e['event'] for e in events] == ['ready', 'send-sync' if sync_pending else 'send',
             'power-cut', 'ready', 'recover', 'confirm', 'power-cut', 'ready', 'reopen', 'halt'],
@@ -121,9 +124,15 @@ def verify(events, sync_pending):
     require(sent['sequence'] == start['sequence'] + 1 and recovered['sequence'] == cold['sequence'] + 1
             and confirmed['sequence'] == recovered['sequence'] + 1 and reopened['sequence'] == final['sequence'],
             'unexpected mempool insertion or removal')
+    order = ('receiver', 'sender') if receiver_first else ('sender', 'receiver')
     for row in (recovered, reopened):
-        require(row['loads'] == [dict(name=name, locked=True, size=row['size'], sequence=row['sequence'])
-                                for name in ('sender', 'receiver')], 'wrong first or second wallet load')
+        loads = [dict(name=name, locked=True, size=row['size'], sequence=row['sequence']) for name in order]
+        if receiver_first:
+            for load in loads:
+                load['receipt'] = dict(txid=payment['txid'], signedSha256=payment['signedSha256'],
+                                       vout=payment['receiveVout'], sats=payment['receiveSats'],
+                                       outputs=1, confirmations=row['confirmations'])
+        require(row['loads'] == loads, 'wrong wallet order, receipt or mempool state')
 
 
 def run(args):
@@ -134,15 +143,15 @@ def run(args):
     sources = {path: digest(ROOT / path) for path in FILES}
     with tempfile.TemporaryDirectory(prefix='qbit-wallet-cut-') as directory:
         work = Path(directory)
-        disk = prepare(work, args.tools.resolve(), args.binary.resolve(), expected)
+        disk = prepare(work, args.tools.resolve(), args.binary.resolve(), expected, args.receiver_first)
         events = exercise(work, args.tools.resolve(), disk, args.sync_pending)
-        verify(events, args.sync_pending)
+        verify(events, args.sync_pending, args.receiver_first)
     require(all(digest(ROOT / path) == value for path, value in sources.items())
             and digest(args.binary) == expected, 'test inputs changed')
     report = dict(result='pass', started_utc=started, completed_utc=utc(),
                   topology='One QEMU TCG Linux guest, same disposable ext4 image, no peers',
                   daemon_sha256=expected, source_sha256=sources, syncPending=args.sync_pending,
-                  events=events)
+                  receiverFirst=args.receiver_first, events=events)
     with args.report.open('x') as out:
         json.dump(report, out)
         out.write('\n')
@@ -154,5 +163,6 @@ if __name__ == '__main__':
     parser.add_argument('binary', type=Path)
     parser.add_argument('report', type=Path)
     parser.add_argument('--sync-pending', action='store_true', help='also sync the guest after sending')
+    parser.add_argument('--receiver-first', action='store_true', help='load the receiver first on both reboots')
     run(parser.parse_args())
     print('PASS', parser.prog)

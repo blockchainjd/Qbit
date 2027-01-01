@@ -10,7 +10,7 @@ import { relayRpc } from './relay-cli.mjs';
 import { listenTransport, requestBlocks, requestTip, PeerTipChangedError, StaleLocatorError } from './relay-transport.mjs';
 import { GENESIS, applyBatch, blockBatch, locatorFor, verifyLab } from './private-relay.mjs';
 
-async function activeHeight(rpc, hash) {
+async function localHeader(rpc, hash) {
   if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash) || hash === GENESIS) return;
   let header;
   try { header = await rpc('getblockheader', hash); }
@@ -18,7 +18,32 @@ async function activeHeight(rpc, hash) {
     if (error.code === -5) return;
     throw error;
   }
-  if (header.confirmations > 0 && await rpc('getblockhash', header.height) === hash) return header.height;
+  if (header.confirmations > 0 && await rpc('getblockhash', header.height) !== hash) return;
+  return header;
+}
+
+async function activeHeight(rpc, hash) {
+  const header = await localHeader(rpc, hash);
+  if (header?.confirmations > 0) return header.height;
+}
+
+// A side tip is only a paging cursor. Never use it to select a chain or
+// lower the recovery floor. Require Core to have the sibling body on disk.
+async function storedSibling(rpc, hash, tip) {
+  const active = await rpc('getblockheader', tip);
+  if (active.confirmations !== 1 || active.height < 1 || !active.chainwork) return false;
+  const tips = await rpc('getchaintips');
+  if (!tips.some(t => t.hash === hash && t.height === active.height && t.branchlen === 1 &&
+      (t.status === 'valid-headers' || t.status === 'valid-fork'))) return false;
+  let block;
+  try { block = await rpc('getblock', hash, 1); }
+  catch (error) {
+    if (error.code === -1 || error.code === -5) return false;
+    throw error;
+  }
+  return block.hash === hash && block.confirmations === -1 && block.height === active.height &&
+    block.previousblockhash === active.previousblockhash && block.chainwork === active.chainwork &&
+    Array.isArray(block.tx) && block.tx.length > 0;
 }
 
 // The server stops at its first active match. A stale active checkpoint
@@ -83,8 +108,14 @@ function checkpointFile(directory, scope, hosts) {
         new Set(state.pending).size === state.pending.length && state.pending.every(h => hosts.includes(h))
         ? state.pending : [];
       for (const [host, hash] of state.peers) {
-        const height = await activeHeight(rpc, hash);
-        if (height === undefined) continue;
+        const header = await localHeader(rpc, hash);
+        if (header?.confirmations === -1 && state.tip === tip && !outstanding.includes(host) &&
+            await storedSibling(rpc, hash, tip)) {
+          valid.set(host, hash);
+          continue;
+        }
+        if (!(header?.confirmations > 0)) continue;
+        const {height} = header;
         if (height > ceiling) return;
         valid.set(host, hash);
         if (ceiling !== Infinity || outstanding.includes(host)) {

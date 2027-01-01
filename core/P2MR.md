@@ -147,9 +147,17 @@ Both runs flush the funded chain before sending. At height 101 the host
 kills QEMU after observing the pending transaction. Only the second run
 requests an additional guest filesystem sync between payment and cut.
 On the same disk the node starts with no wallets, no mempool dump and
-an empty pool. Loading the locked sender restores the original signed
+an empty pool. By default the locked sender restores the original signed
 transaction. Loading the receiver leaves the pool at one entry. The
 host never submits a transaction.
+
+Add `--receiver-first` to either command with a fresh report path.
+On both restarts the locked receiver loads before the sender. At 101
+the receiver alone restored the original signed transaction. The pool
+went from zero entries to one. Loading the sender changed neither the
+entry nor the pool sequence. After each wallet load the trial checks
+the receiver's balance, output index, transaction ID, signed bytes and
+confirmation count. A second credit fails the trial.
 
 After mining block 102 and syncing the guest, the host kills QEMU again.
 The third boot must preserve the tip and UTXO digest, both output

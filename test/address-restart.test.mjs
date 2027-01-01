@@ -131,7 +131,7 @@ for (const confirmed of [false, true]) {
 }
 
 // Exercise the host verifier without starting a VM or needing any real wallet.
-function trial(syncPending) {
+function trial(syncPending, receiverFirst) {
   const payment = { txid: 'a'.repeat(64), input: 'b'.repeat(64), signedSha256: 'c'.repeat(64),
     receiveVout: 1, changeVout: 0, receiveSats: 1_200_000_000, changeSats: 3_799_997_090, feeSats: 2910 };
   const ledger = height => ({ height, tip: String(height % 10).repeat(64),
@@ -141,8 +141,12 @@ function trial(syncPending) {
   const cut = boot => ({ id: 'A', event: 'power-cut', boot, status: -9 });
   function observation(boot, event, confirmations, sequence, guestSync) {
     const size = 1 - confirmations;
-    const loads = ['recover', 'reopen'].includes(event)
-      ? ['sender', 'receiver'].map(name => ({ name, locked: true, size, sequence })) : undefined;
+    const order = receiverFirst ? ['receiver', 'sender'] : ['sender', 'receiver'];
+    const loads = ['recover', 'reopen'].includes(event) ? order.map(name => ({
+      name, locked: true, size, sequence,
+      receipt: receiverFirst ? { txid: payment.txid, signedSha256: payment.signedSha256,
+        vout: payment.receiveVout, sats: payment.receiveSats, outputs: 1, confirmations } : undefined,
+    })) : undefined;
     return { id: 'A', event, boot, ...ledger(101 + confirmations), sequence, size, loads, guestSync,
       networkactive: false, connections: 0, lockedWallets: 2, payment: { ...payment },
       confirmations, changeConfirmations: confirmations };
@@ -161,11 +165,11 @@ function trial(syncPending) {
   };
 }
 
-function rejectChanges(changes) {
+function rejectChanges(changes, receiverFirst = false) {
   const cases = [false, true].flatMap(sync => [null, ...changes].map(change => {
-    const trace = trial(sync);
+    const trace = trial(sync, receiverFirst);
     change?.(trace);
-    return [sync, Object.values(trace)];
+    return receiverFirst ? [sync, Object.values(trace), true] : [sync, Object.values(trace)];
   }));
   const result = execFileSync('python3', ['-B', 'test-support/wallet-cut.py'], {
     cwd: new URL('../', import.meta.url), input: JSON.stringify(cases), encoding: 'utf8', timeout: 10_000,
@@ -184,12 +188,29 @@ test('wallet power loss requires two SIGKILLs and three boots on matching ledger
 });
 
 test('only a locked wallet may restore the pending payment once after power loss', () => {
-  rejectChanges([
-    t => { t.sent.noDump = false; }, t => { t.cold.size = 1; }, t => { t.cold.wallets = 1; },
+  for (const receiverFirst of [false, true]) rejectChanges([
+    t => { t.sent.noDump = false; }, t => { t.cold.noDump = false; },
+    t => { t.cold.size = 1; }, t => { t.cold.wallets = 1; },
+    t => { t.recovered.loads.reverse(); }, t => { t.reopened.loads.reverse(); },
     t => { t.recovered.loads[0].locked = false; }, t => { t.recovered.loads[0].size = 0; },
     t => { t.recovered.loads[1].size = 2; }, t => { t.recovered.loads[1].sequence++; },
     t => { t.recovered.lockedWallets = 1; }, t => { t.confirmed.sequence++; }, t => { t.reopened.size = 1; },
-  ]);
+  ], receiverFirst);
+});
+
+test('a receiver loaded first must retain one original credit before and after loading the sender', () => {
+  const changes = [];
+  for (const stage of ['recovered', 'reopened']) {
+    for (const index of [0, 1]) {
+      changes.push(t => { delete t[stage].loads[index].receipt; });
+      for (const bad of [{ outputs: 0 }, { outputs: 2 }, { sats: 0 }, { sats: 2_400_000_000 },
+        { signedSha256: 'd'.repeat(64) }, { txid: 'e'.repeat(64) }, { vout: 0 },
+        { confirmations: stage === 'recovered' ? 1 : 0 }]) {
+        changes.push(t => { Object.assign(t[stage].loads[index].receipt, bad); });
+      }
+    }
+  }
+  rejectChanges(changes, true);
 });
 
 test('a second cut must preserve the same signed bytes, payment, change and single confirmation', () => {
