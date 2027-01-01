@@ -76,12 +76,17 @@ def run(args):
         same(initial, lab.ready(b))
         same(initial, lab.ready(c))
         require(initial['height'] == initial['pending'] == 0, 'expected empty labs')
-        shared = [initial['tip'], *a.act('seed')['mined']]
-        poll(b, shared, 0, 16)
-        poll(c, shared, 0, 16, 16)
-        audit(c, shared, 16)
+        # Let C learn two genuine peer checkpoints without editing its cache.
+        start = 4 if args.unequal else 16
+        shared = [initial['tip'], *a.act('partial-seed' if args.unequal else 'seed')['mined']]
+        poll(b, shared, 0, start)
+        poll(c, shared, 0, start, start)
+        if args.unequal:
+            shared.extend(a.act('advance')['mined'])
+            poll(c, shared, start, 16, start)
+        audit(c, shared, start)
         shared.extend(a.act('advance')['mined'])
-        poll(b, shared, 16, 28)
+        poll(b, shared, start, 28)
 
         left, right = compete(a, b, shared[-1])
         winner = shared + left['mined']
@@ -96,11 +101,14 @@ def run(args):
         if args.streaming:
             require(not retries and not held['closedBeforeHeaders'] and held['delayMs'] > 15_000
                     and held['fullBytes'] == first['pages'][0]['bytes'] > 1
-                    and original['reading'] and original['bytesAtGrace'] == 1
-                    and alternate['locator'][0] == winner[-1], 'expected an uninterrupted split response')
-            check_pages(first, [('A', winner, 16), ('B', loser, 28)], staged=1)
-            order = [('A', winner, 29), ('B', loser, 29)]
-            side(c, loser[-1])
+                    and original['reading'] and original['bytesAtGrace'] == 1,
+                    'expected an uninterrupted split response')
+            if args.control:
+                require(alternate['locator'][0] == shared[16], 'expected the old locator')
+                check_pages(first, [('B', loser, 16), ('A', winner, 16)], staged=1, repeats=12)
+            else:
+                require(alternate['locator'][0] == winner[-1], 'alternate missed the first page')
+                check_pages(first, [('A', winner, 16), ('B', loser, 28)], staged=1)
         else:
             retry, = retries
             require(held['closedBeforeHeaders'] and held['delayMs'] > 0 and original['cancelled']
@@ -109,9 +117,12 @@ def run(args):
                     'expected A cancellation and a fresh locator after B won the race')
             check_pages(first, [('B', loser, 16), ('A', winner, 16 if args.control else 28)],
                         staged=1, repeats=12 if args.control else 0)
-            order = [('B', loser, 29), ('A', winner, 29)]
-            side(c, winner[-1])
-        same(left if args.streaming else right, first)
+        a_first = args.streaming and not args.control
+        order = [('A', winner, 29), ('B', loser, 29)]
+        if not a_first:
+            order.reverse()
+        side(c, loser[-1] if a_first else winner[-1])
+        same(left if a_first else right, first)
         idle = c.act('pull')
         same(first, idle)
         check_pages(idle, order)
@@ -145,8 +156,11 @@ if __name__ == '__main__':
     parser.add_argument('tools', type=Path)
     parser.add_argument('binary', type=Path)
     parser.add_argument('report', type=Path)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--streaming', action='store_true', help='delay A after one response body byte')
-    mode.add_argument('--control', action='store_true', help='require 12 repeated bodies from the prior relay')
-    run(parser.parse_args())
+    parser.add_argument('--unequal', action='store_true', help='start C with A at 16 and B at 4')
+    parser.add_argument('--streaming', action='store_true', help='delay A after one response body byte')
+    parser.add_argument('--control', action='store_true', help='expect 12 repeats on the historical relay')
+    args = parser.parse_args()
+    if args.control and args.streaming != args.unequal:
+        parser.error('use --control alone for dev.50 or with --unequal --streaming for dev.51')
+    run(args)
     print('PASS', parser.prog)
