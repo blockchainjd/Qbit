@@ -451,10 +451,53 @@ servers, a failed initial probe, concurrent downloads from multiple
 sources and competing branches can still produce repeats. These trials
 use an isolated confirmed-block relay on a single host.
 
+## Observe a receiver outage
+
+The dev.49 runner measured 86,400.000313 seconds from C's clean VM
+exit to the next boot request. The original supervisor returned an
+empty guest list throughout and still records an incomplete run.
+Its 28,850 heartbeats establish timing continuity only. The independent
+journal recorded 5,859 consecutive samples of the same A and B without C,
+spanning 86,396.746 seconds. The largest guest sampling gap was 15.048
+seconds rounded up. The next C had a different boot identity. Polling
+cannot exclude a brief change between samples.
+
+Replaying the recorded block sequences against the frozen build showed
+that C resumed at 16 and received 128 then 97 blocks. B resumed at 28
+and received 128 then 85. Both finished at 241 without repeats. All
+three UTXO digests, tips and work totals matched. This result applies
+only to the original single-host guest run.
+
+For a new Linux trial, use a fresh private directory and the same
+isolated tools and pinned daemon as the distant-peer trial. Start the
+[observer](../lab/outage.py) before C shuts down. It matches direct
+children by parent PID and process start time, including children from
+other threads. It does not require the optional per-thread children file.
+
+```sh
+set -eu
+umask 077
+trial=$(mktemp -d)
+python3 -B lab/distant.py "$TOOLS" "$OFFLINE_DAEMON" "$trial/run.json" --minimum-offline-seconds 86400 &
+runner=$!
+observer=0
+python3 -B lab/outage.py observe "$runner" > "$trial/guests.jsonl" || observer=$?
+wait "$runner"
+test "$observer" -eq 0
+python3 -B lab/outage.py review "$trial/guests.jsonl" "$trial/run.json"
+```
+
+Review checks source digests, the runner's measured interval and the
+observation bounds. A short observation earns no day credit. Check the
+ledger independently. The read-only `reconcile` command is specific to
+the archived supervisor and its independent journal.
+
 ## Two miners on the same parent
 
 A and B both extend block 28. Their mining commands overlap and produce
-distinct blocks with equal work at height 29. C last saw both peers at 16.
+distinct blocks with equal work at height 29. C last saw A at 16 and
+B at either 16 or 4. In the unequal case, C first learns both tips at 4,
+then follows A to 16 while B stays at 4.
 It needs the 12 shared blocks, 17–28, and both siblings. Counting by height
 would incorrectly classify one sibling as a repeat.
 
@@ -464,8 +507,8 @@ then sent the shared blocks again. The receiver now orders an older active
 checkpoint by height when the peer tip is unknown or its probe fails.
 A stored side branch keeps its own cursor. Only Core selects the best chain.
 
-With tip probing enabled, if every peer's checkpoint matches the local tip
-at the start of a round, the receiver asks one peer at a time. At the
+With tip probing enabled, the receiver asks one peer at a time once it
+has checkpoints for at least two peers at the start of the round. At the
 15-second grace deadline a request still waiting for headers yields to the
 next peer and gets one retry after the other reads. If the response has
 started, the receiver waits for it to finish or hit the transport deadline
@@ -475,6 +518,7 @@ getting the same stale locator before the first page has been checked.
 | Transfer to C during the tie | First page | Second page | Repeats | Page bytes |
 | --- | --- | --- | ---: | ---: |
 | Previous receiver, delayed A | 17–29B | 17–29A | 12 | 13,540 |
+| dev.51, unequal checkpoints, A streaming | 17–29B | 17–29A | 12 | 13,540 |
 | Ordered reads, delayed A | 17–29B | 29A | 0 | 7,552 |
 | Ordered reads, A already streaming | 17–29A | 29B | 0 | 7,552 |
 
@@ -491,12 +535,15 @@ python3 -B lab/competing.py "$TOOLS" "$OFFLINE_DAEMON" "$DELAYED_REPORT"
 python3 -B lab/competing.py "$TOOLS" "$OFFLINE_DAEMON" "$STREAM_REPORT" --streaming
 ```
 
+Add `--unequal` to either command to start the race with checkpoints
+16 and 4. For the streaming control, use the same driver and guest
+script in a separate checkout of dev.51 with `--unequal --streaming --control`.
 For the delayed control use the same driver and guest script in a separate
 checkout of dev.50 with `--control`. That flag expects 12 repeats and does
 not switch the implementation. In the guest trials A wins. Separate
 three-process trials with controlled page delivery exercised either winner.
 This is a one-host, confirmed-block relay experiment. It does not establish
-zero repeats for different starting checkpoints, unbounded forks or native
+zero repeats with missing checkpoints, unbounded forks or native
 Bitcoin P2P.
 
 ## Retrieve the remaining blocks from a slow peer

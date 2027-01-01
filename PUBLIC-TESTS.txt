@@ -69,3 +69,4 @@ test/wallet.test.mjs
 test/watch-pair.test.mjs
 test/witness-v2.test.mjs
 test/address-restart.test.mjs
+test/outage.test.mjs

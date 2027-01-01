@@ -1,7 +1,7 @@
 // Explicit offline regtest exercise with two temporary encrypted wallets.
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { decodeV2Address, v2Policy } from './witness-v2.mjs';
@@ -68,12 +68,40 @@ export function checkOutput(coins, entry, tx, amount, confirmed) {
   return out;
 }
 
+// Check disk replay before either wallet loads. When the dump was moved,
+// the first wallet must restore the exact signed bytes on its own.
+export async function checkWalletLoad(rpc, pendingTx, recoverFirst) {
+  const pool = pendingTx ? [pendingTx.txid] : [];
+  assert.deepEqual(await rpc('listwallets'), []);
+  assert.deepEqual(await rpc('getrawmempool'), recoverFirst ? [] : pool);
+  if (recoverFirst) await assert.rejects(rpc('getrawtransaction', pendingTx.txid), { code: -5 });
+  const order = recoverFirst === 'receiver' ? ['receiver', 'sender'] : ['sender', 'receiver'];
+  const loaded = [];
+  for (const name of order) {
+    await rpc('loadwallet', name);
+    await rpc('syncwithvalidationinterfacequeue');
+    loaded.push(name);
+    assert.deepEqual((await rpc('listwallets')).sort(), [...loaded].sort());
+    const wallet = rpc.wallet(name);
+    assert.equal((await wallet('getwalletinfo')).unlocked_until, 0);
+    assert.deepEqual(await rpc('getrawmempool'), pool);
+    if (pendingTx) {
+      assert.equal(await rpc('getrawtransaction', pendingTx.txid), pendingTx.hex);
+      const entry = await wallet('gettransaction', pendingTx.txid);
+      assert.equal(entry.txid, pendingTx.txid);
+      assert.equal(entry.confirmations, 0);
+      assert.equal(entry.hex, pendingTx.hex);
+    }
+  }
+}
+
 async function snapshot(rpc, { txid, change, source, target, fee, tx }, tip) {
   const confirmed = tip !== undefined;
   assert.deepEqual(await rpc('getrawmempool'), confirmed ? [] : [txid]);
   if (confirmed) {
     assert.equal(await rpc('getbestblockhash'), tip);
     assert.deepEqual((await rpc('getblock', tip)).tx.slice(1), [txid]);
+    assert.equal((await rpc('getblockstats', tip, ['totalfee'])).totalfee, sats(fee));
     assert.equal(await rpc('getrawtransaction', txid, false, tip), tx.hex);
   } else {
     assert.equal((await rpc('getmempoolentry', txid)).fees.base, fee);
@@ -136,7 +164,8 @@ async function reconfirm(rpc, peer, miner) {
 }
 
 async function run(binary, binarySha256, mode) {
-  const pending = mode === '--pending';
+  const poolLoss = mode === '--pool-loss';
+  const pending = mode === '--pending' || poolLoss;
   const reorg = mode === '--reorg' || pending;
   assert.equal(createHash('sha256').update(readFileSync(binary)).digest('hex'), binarySha256);
   assert.equal(process.env.NODE_USE_ENV_PROXY === '1' || /--use[-_]env[-_]proxy/.test(
@@ -149,22 +178,18 @@ async function run(binary, binarySha256, mode) {
     const { version } = node;
     let { rpc } = node;
     let daemonRestarts = 0;
-    async function restart(pool) {
+    async function restart(pendingTx, recoverFirst) {
       const head = await rpc('getbestblockhash');
       assert.equal(await node.shutdown(), 0);
       node = null;
+      // Simulate loss of only this clean shutdown's dump. Leave the wallets
+      // and chain untouched, and keep the final confirmed restart ordinary.
+      if (recoverFirst) renameSync(join(dir, 'regtest', 'mempool.dat'), join(dir, recoverFirst + '.dump'));
       node = await start(binary, dir);
       rpc = node.rpc;
       await waitFor('mempool replay', async () => (await rpc('getmempoolinfo')).loaded);
       assert.equal(await rpc('getbestblockhash'), head);
-      // Check disk replay before either wallet can resubmit a payment.
-      assert.deepEqual(await rpc('listwallets'), []);
-      assert.deepEqual(await rpc('getrawmempool'), pool);
-      for (const name of ['sender', 'receiver']) {
-        await rpc('loadwallet', name);
-        await rpc('syncwithvalidationinterfacequeue');
-        assert.deepEqual(await rpc('getrawmempool'), pool);
-      }
+      await checkWalletLoad(rpc, pendingTx, recoverFirst);
       daemonRestarts++;
     }
     assert.equal(version, 320100);
@@ -193,16 +218,18 @@ async function run(binary, binarySha256, mode) {
     assert.equal(tx.txid, txid);
     const expected = { txid, change, source, target, fee, tx };
     const pendingHeights = [];
-    async function checkPending() {
+    const firstWallets = [];
+    async function checkPending(first) {
       await rpc('syncwithvalidationinterfacequeue');
       const unconfirmed = await snapshot(rpc, expected);
       if (pending) {
         pendingHeights.push(await rpc('getblockcount'));
-        await restart([txid]);
+        await restart(tx, poolLoss ? first : undefined);
+        if (poolLoss) firstWallets.push(first);
         assert.deepEqual(await snapshot(rpc, expected), unconfirmed);
       }
     }
-    if (pending) await checkPending();
+    if (pending) await checkPending('sender');
     const [tip] = await rpc('generatetoaddress', 1, miner);
     await rpc('syncwithvalidationinterfacequeue');
     const before = await snapshot(rpc, expected, tip);
@@ -211,14 +238,14 @@ async function run(binary, binarySha256, mode) {
       const peer = await start(binary, mkdtempSync(join(dir, 'fork-')));
       try {
         await displace(rpc, peer.rpc, tip, miner);
-        await checkPending();
+        await checkPending('receiver');
         confirmedTip = await reconfirm(rpc, peer.rpc, miner);
         assert.deepEqual(await snapshot(rpc, expected, confirmedTip), before);
       } finally {
         assert.equal(await peer.shutdown(), 0);
       }
     }
-    await restart([]);
+    await restart();
     assert.deepEqual(await snapshot(rpc, expected, confirmedTip), before);
     if (reorg) {
       assert.equal((await rpc('getblockheader', tip)).confirmations, -1);
@@ -230,7 +257,10 @@ async function run(binary, binarySha256, mode) {
       binarySha256, network: qbit.network, connections: 0, height: await rpc('getblockcount'),
       daemonRestarts, lockedWallets: 2, receiveSats: sats(payment), changeSats: sats(change),
       feeSats: sats(fee), confirmedOutputsPreserved: 2, rawPolicy: 'unknown', policy: qbit.policy,
-      ...(pending && { pendingRestart: { heights: pendingHeights, beforeWalletLoad: 1,
+      ...(poolLoss && { poolLoss: { heights: pendingHeights, cleanDumpsMoved: firstWallets.length, beforeWalletLoad: 0,
+        firstWallets, afterEachWalletLoad: 1, unchangedTransaction: true,
+        explicitSubmissions: 0, confirmedPoolSize: 0 } }),
+      ...(mode === '--pending' && { pendingRestart: { heights: pendingHeights, beforeWalletLoad: 1,
         afterEachWalletLoad: 1, unchangedTransaction: true, confirmedPoolSize: 0 } }),
       ...(reorg && { reorg: { forkHeight: 101, detachedHeight: 102, pendingHeight: 103,
         replacementHeight: 104, pendingTransactions: 1, oldBlockInactive: true, matchingUtxoDigest: true } }),
@@ -246,7 +276,8 @@ async function run(binary, binarySha256, mode) {
 
 if (import.meta.main) {
   const mode = process.argv[4];
-  assert.ok(process.argv.length === 4 || (process.argv.length === 5 && ['--reorg', '--pending'].includes(mode)),
-    'Expected an offline lab binary, SHA-256 and optional --reorg or --pending');
+  assert.ok(process.argv.length === 4 ||
+    (process.argv.length === 5 && ['--reorg', '--pending', '--pool-loss'].includes(mode)),
+    'Expected an offline lab binary, SHA-256 and optional --reorg, --pending or --pool-loss');
   console.log(JSON.stringify(await run(resolve(process.argv[2]), process.argv[3], mode), null, 2));
 }

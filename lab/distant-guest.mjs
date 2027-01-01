@@ -161,12 +161,13 @@ async function run() {
   for await (const command of createInterface({ input: process.stdin, terminal: false })) {
     let details;
     switch (command) {
+      case 'partial-seed':
       case 'seed':
       case 'advance':
       case 'extend':
       case 'lead': {
         assert.equal(id, command === 'lead' ? 'C' : 'A');
-        const count = { seed: 16, advance: 12, extend: 213, lead: 13 }[command];
+        const count = { 'partial-seed': 4, seed: 16, advance: 12, extend: 213, lead: 13 }[command];
         details = { mined: await mine(count) };
         break;
       }

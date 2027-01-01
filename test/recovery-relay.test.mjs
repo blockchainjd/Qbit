@@ -1206,37 +1206,45 @@ for (const [winner, offline] of [[A, false], [B, false], [A, true]]) {
   });
 }
 
-test('a response already streaming at grace expiry finishes before the other miner gets a locator', async t => {
-  t.mock.timers.enable({apis:['setTimeout']});
-  const target = receiver(branch(16));
-  const first = branch(29);
-  const other = branch(29, 2, 28);
-  const stream = Promise.withResolvers();
-  const requests = [];
-  let height = 16;
-  const pull = recoveryPuller({
-    rpc:target.rpc, hosts:[A, B], graceMs:10,
-    fetchTip:host => response((host === A ? first : other).ids[height]),
-    async fetchPage(host, locator) {
-      const result = page(host === A ? first : other, locator, height);
-      if (height === 29) {
-        requests.push([host, result.data.anchorHeight]);
-        if (host === A) await stream.promise;
-      }
-      return result;
-    },
+for (const [a, b] of [[16, 16], [16, 4], [4, 16], [4, 10]]) {
+  test(`a streaming page finishes before the other miner gets a locator (checkpoints ${a}/${b})`, async t => {
+    t.mock.timers.enable({apis:['setTimeout']});
+    const target = receiver(branch(16));
+    const first = branch(29);
+    const other = branch(29, 2, 28);
+    const stream = Promise.withResolvers();
+    const requests = [];
+    let racing = false;
+    const height = host => racing ? 29 : host === A ? a : b;
+    const pull = recoveryPuller({
+      rpc:target.rpc, hosts:[A, B], graceMs:10,
+      fetchTip:host => response((host === A ? first : other).ids[height(host)]),
+      async fetchPage(host, locator) {
+        const result = page(host === A ? first : other, locator, height(host));
+        if (racing) {
+          requests.push([host, result.data.anchorHeight]);
+          if (host === A) await stream.promise;
+        }
+        return result;
+      },
+    });
+    const initial = await pull();
+    assert.ok(initial.sources.every(s => s.ok));
+    assert.equal(initial.received, 0);
+    racing = true;
+    const pending = pull();
+    await expireGrace(t);
+    const beforeCompletion = requests.slice();
+    stream.resolve();
+    const result = await pending;
+    assert.deepEqual(beforeCompletion, [[A, 16]]);
+    assert.deepEqual(requests, [[A, 16], [B, 28]]);
+    assert.deepEqual([result.received, result.duplicate, result.staged], [14, 0, 1]);
+    requests.length = 0;
+    assert.equal((await pull()).received, 0);
+    assert.deepEqual(target.submitted, [...first.ids.slice(17), other.ids[29]]);
   });
-  assert.equal((await pull()).received, 0);
-  height = 29;
-  const pending = pull();
-  await expireGrace(t);
-  assert.deepEqual(requests, [[A, 16]]);
-  stream.resolve();
-  const result = await pending;
-  assert.deepEqual(requests, [[A, 16], [B, 28]]);
-  assert.deepEqual([result.received, result.duplicate, result.staged], [14, 0, 1]);
-  assert.deepEqual(target.submitted, [...first.ids.slice(17), other.ids[29]]);
-});
+}
 
 test('an unavailable alternate releases the deferred peer once and preserves the last common checkpoint', async t => {
   t.mock.timers.enable({apis:['setTimeout']});

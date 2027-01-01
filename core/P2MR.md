@@ -109,4 +109,24 @@ output identities, ownership, scripts, labels, balances and fee across
 restarts. QBIT shows both unconfirmed outputs as pending. At 104 the
 receiver has one payment of 12 and the sender has 37.99997090 in change,
 with a single fee of 2,910 sat. This uses a persisted mempool. Recovery
-after an abrupt power loss or without a mempool file is a separate test.
+after an abrupt power loss remains open.
+
+## Restart without the saved mempool
+
+```sh
+node core/check-address-restart.mjs bin/qbitd-lab "$EXPECTED_SHA256" --pool-loss
+```
+
+This check moves the temporary node's mempool dump aside after two
+clean stops. Wallet storage and the chain remain in place. At startup
+the node must finish replay with no wallets, no pooled transactions
+and no lookup result for the pending transaction.
+
+At 101 the locked sender loads first. At 103, after a heavier chain
+displaces the original confirmation, the locked receiver loads first.
+Each first load restores the original signed transaction without an
+explicit submission. Loading the other wallet leaves exactly one copy.
+The winning chain at 104 and the final restart show one 12-unit payment,
+one change output of 37.99997090, a single 2,910 sat fee and an empty
+pool. This covers loss of the saved pool in isolation. It does not
+exercise wallet file loss, disabled persistence or a crash during a write.
