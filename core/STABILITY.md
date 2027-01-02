@@ -171,8 +171,13 @@ endpoints. The file contains no credentials or wallet data.
 
 The relay writes a changed snapshot atomically after a completed poll.
 It checks the version, genesis, local tip, scope and ordered sources
-before reusing any entries. Core must confirm each hint on the active
-chain. Side-branch cursors remain usable only in the live session.
+before reusing any entries. Core checks active hints against its chain.
+At an unchanged tip, a peer with no outstanding recovery can also resume
+from a stored sibling. It must be a one-block branch marked
+`valid-headers` or `valid-fork`. The receiver reads the local block body
+and checks its hash, height, parent and work against the tie. A header
+alone is insufficient. The sibling only locates the next page. It cannot
+lower the recovery floor or decide which branch wins.
 Missing, malformed or unrelated data falls back to ordinary synchronization,
 which may repeat blocks. Unsafe file types or permissions and I/O errors
 fail the poll. If the CLI reports `waiting for local lab`, check the
@@ -539,6 +544,21 @@ the same VM tools and pinned offline build as the moving-peer trial.
 python3 -B lab/competing.py "$TOOLS" "$OFFLINE_DAEMON" "$DELAYED_REPORT"
 python3 -B lab/competing.py "$TOOLS" "$OFFLINE_DAEMON" "$STREAM_REPORT" --streaming
 ```
+
+Add `--restart-tie` to either command to shut C down cleanly at 29.
+Before reconnecting, the new guest checks both saved hashes, the local
+sibling and the active ledger on the same disk. With A streaming, C kept
+A active. With A delayed, C kept B active until A mined block 30. Both
+trials returned two empty pages on the first poll after reboot (568 JSON
+bytes in total). C fetched just one new block when A extended its branch.
+All three ledgers matched at 30. The nodes can legitimately disagree on
+the active tip during the tie.
+
+For the control, run this host driver in a separate dev.53 checkout with
+`--restart-tie --streaming --expect-replay`. The first poll downloaded
+B's stored block again (1,066 JSON bytes). The flag checks the expected
+repeat and leaves the relay implementation unchanged. These measurements
+exclude probes and transport overhead. This reboot used a clean shutdown.
 
 Use `--missing` to remove the disposable guest's hint file at height 16
 and create a fresh puller. The Core data directory stays intact. For the

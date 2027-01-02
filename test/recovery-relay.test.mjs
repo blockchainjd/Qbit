@@ -1312,3 +1312,93 @@ test('a checkpoint in a sparse gap still precedes older entries when the new for
   assert.deepEqual(sent.slice(cursor - 1, cursor + 2), [a.ids[17], a.ids[16], a.ids[13]]);
   assert.deepEqual([result.received, result.staged, result.duplicate], [26, 13, 0]);
 });
+async function tiedRestart(t) {
+  const checkpointDir = mkdtempSync(join(tmpdir(), 'qbit-tie-'));
+  t.after(() => rmSync(checkpointDir, {recursive:true, force:true}));
+  const target = receiver(branch(28));
+  const forks = new Map([[A, branch(30)], [B, branch(30, 2, 28)]]);
+  const tip = forks.get(A).ids[29], sibling = forks.get(B).ids[29];
+  const parent = forks.get(A).ids[28];
+  const heights = new Map([[A, 29], [B, 29]]);
+  const requests = [];
+  const work = 'a'.repeat(64);
+  const info = {height:29, previousblockhash:parent, chainwork:work};
+  const side = {hash:sibling, height:29, branchlen:1, status:'valid-headers'};
+  const block = {...info, hash:sibling, confirmations:-1, tx:['c'.repeat(64)]};
+  const rpc = async (method, id, verbosity) => {
+    if (method === 'getchaintips') return [side];
+    if (method === 'getblock' && verbosity === 1) {
+      assert.equal(id, sibling);
+      return block;
+    }
+    const result = await target.rpc(method, id, verbosity);
+    if (method === 'getblockheader' && (id === tip || id === sibling)) return {...info, hash:id, ...result};
+    return result;
+  };
+  const open = (local=rpc) => recoveryPuller({
+    rpc:local, hosts:[A,B], checkpointDir,
+    fetchTip:host => ({...response(forks.get(host).ids[heights.get(host)]), guarded:true}),
+    fetchPage(host, locator) {
+      const reply = page(forks.get(host), locator, heights.get(host));
+      requests.push([host, locator, reply.data.anchorHeight]);
+      return reply;
+    },
+  });
+  const tie = await open()();
+  assert.deepEqual([tie.accepted, tie.staged, tie.duplicate], [1, 1, 0]);
+  assert.deepEqual(target.submitted, [tip, sibling]);
+  requests.length = 0;
+  return {open, rpc, target, sibling, tip, forks, heights, requests, side, block};
+}
+
+for (const winner of [A,B]) {
+  test('restart at a tie reuses the stored sibling before ' + winner + ' wins', async t => {
+    const {open, target, sibling, tip, forks, heights, requests} = await tiedRestart(t);
+    const pull = open();
+    const resumed = await pull();
+    assert.ok(resumed.sources.every(s => s.ok));
+    assert.equal(resumed.received, 0);
+    assert.deepEqual(requests.map(([host, , anchor]) => [host, anchor]), [[A,29],[B,29]]);
+    assert.deepEqual(requests[1][1].slice(0,2), [tip,sibling]);
+    assert.equal(target.active.at(-1), tip);
+    heights.set(winner, 30);
+    const extension = await pull();
+    assert.deepEqual([extension.accepted, extension.received, extension.duplicate], [1,1,0]);
+    assert.deepEqual(target.active, forks.get(winner).ids);
+    assert.equal((await pull()).received, 0);
+    assert.deepEqual(target.submitted, [tip, sibling, forks.get(winner).ids[30]]);
+  });
+}
+
+test('restart at a tie can follow a sibling already extended while offline', async t => {
+  const {open, target, forks, heights} = await tiedRestart(t);
+  heights.set(B, 30);
+  const resumed = await open()();
+  assert.deepEqual([resumed.received, resumed.accepted, resumed.duplicate], [1,1,0]);
+  assert.deepEqual(target.active, forks.get(B).ids);
+});
+
+test('restart at a tie requires a stored eligible tip, matching parent and equal work', async t => {
+  const {open, rpc, sibling, requests, side, block} = await tiedRestart(t);
+  for (const [tipChange, bodyChange] of [
+    [{status:'headers-only'}], [{status:'invalid'}], [{branchlen:2}], [{height:28}],
+    [{}, {chainwork:'b'.repeat(64)}], [{}, {previousblockhash:GENESIS}],
+    [{}, {hash:GENESIS}], [{}, {tx:[]}], [{}, null],
+  ]) {
+    requests.length = 0;
+    let restoring = true;
+    const pull = open((method, id, verbosity) => {
+      if (method === 'submitblock') restoring = false;
+      if (restoring && method === 'getchaintips') return [{...side, ...tipChange}];
+      if (method === 'getblock' && verbosity === 1) {
+        if (bodyChange === null) throw Object.assign(new Error('Block not available'), {code:-1});
+        return {...block, ...bodyChange};
+      }
+      return rpc(method, id, verbosity);
+    });
+    const resumed = await pull();
+    assert.ok(resumed.sources.every(s => s.ok));
+    assert.ok(!requests[1][1].includes(sibling));
+    assert.equal(resumed.duplicate, 1);
+  }
+});

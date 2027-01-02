@@ -35,7 +35,7 @@ def compete(a, b, parent):
     return left, right
 
 
-def check_pages(row, expected, staged=0, repeats=0):
+def check_pages(row, expected, staged=0, repeats=0, known=()):
     """Bind each delivered body to the expected branch and submission order."""
     sync = row['sync']
     pages = row['pages']
@@ -53,7 +53,7 @@ def check_pages(row, expected, staged=0, repeats=0):
         ids.extend(suffix)
     require(row['submissions'] == sync['received'] == len(ids) and row['sequence'] == sequence(ids),
             'wrong submission count or order')
-    require(sync['duplicate'] == len(ids) - len(set(ids)) == repeats and sync['staged'] == staged
+    require(sync['duplicate'] == len(ids) - len(set(ids).difference(known)) == repeats and sync['staged'] == staged
             and sync['accepted'] == len(ids) - staged - repeats, 'wrong block disposition')
     require(sync['bytes'] == sum(p['bytes'] for p in pages), 'wrong page byte count')
 
@@ -142,6 +142,31 @@ def run(args):
         same(first, idle)
         check_pages(idle, order)
 
+        if args.restart_tie:
+            active, sibling = (winner, loser) if a_first else (loser, winner)
+            before = audit(c, active)
+            require(before['checkpoint'] == dict(tip=active[-1], peers=[
+                [IPS['A'], winner[-1]], [IPS['B'], loser[-1]]]), 'missing tied checkpoints')
+            same(before, c.act('halt'))
+            c = lab.boot('C')
+            same(before, lab.ready(c, restored=True))
+            restored = audit(c, active)
+            require(restored['offline'] and restored['checkpoint'] == before['checkpoint']
+                    and restored['utxoHash'] == before['utxoHash'], 'changed ledger or hints on reboot')
+            side(c, sibling[-1])
+            require(not c.act('reconnect')['offline'], 'C stayed offline')
+            # The new puller starts with A even if B previously answered first.
+            order = [('A', winner, 29), ('B', loser, 29)]
+            resumed = c.act('pull')
+            same(before, resumed)
+            expected = [(host, chain, 28 if args.expect_replay and chain is sibling else anchor)
+                        for host, chain, anchor in order]
+            check_pages(resumed, expected, repeats=int(args.expect_replay), known=[sibling[-1]])
+            side(c, sibling[-1])
+            settled = c.act('pull')
+            same(before, settled)
+            check_pages(settled, order)
+
         extension = a.act('outwork')
         require(extension['parent'] == winner[-1] and extension['chainwork'] > right['chainwork'],
                 'expected A to extend its branch')
@@ -175,9 +200,13 @@ if __name__ == '__main__':
     layout.add_argument('--missing-peer', action='store_true', help='reboot C with no hint for B')
     layout.add_argument('--missing', action='store_true', help='discard the entire hint file and restart the receiver puller')
     layout.add_argument('--unequal', action='store_true', help='start C with A at 16 and B at 4')
+    layout.add_argument('--restart-tie', action='store_true', help='reboot C with both blocks stored at 29')
+    parser.add_argument('--expect-replay', action='store_true', help='require the dev.53 repeat after reboot')
     parser.add_argument('--streaming', action='store_true', help='delay A after one response body byte')
     parser.add_argument('--control', action='store_true', help='expect 12 repeats on the historical relay')
     args = parser.parse_args()
+    if args.expect_replay and not args.restart_tie or args.restart_tie and args.control:
+        parser.error('use --restart-tie with --expect-replay for the dev.53 comparison')
     if args.control and args.streaming != (args.unequal or args.missing or args.missing_peer):
         parser.error('use --control alone for dev.50 or --streaming with --unequal (dev.51) or --missing/--missing-peer (dev.52)')
     run(args)

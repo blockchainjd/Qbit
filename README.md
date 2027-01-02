@@ -13,7 +13,7 @@ Never point a test at a production wallet, a Bitcoin data directory or a public 
 
 ## Current status
 
-The public source is **v0.12-dev.53**. The native node adds an experimental
+The public source is **v0.12-dev.54**. The native node adds an experimental
 witness-v2 spending path to Bitcoin Core 32.1. See the [Bitcoin behavior
 comparison](core/BITCOIN-PARITY.md) and the [public ML-DSA-65 verification
 cases](test-support/ml-dsa-65/README.md).
@@ -44,6 +44,8 @@ cases](test-support/ml-dsa-65/README.md).
   With [two competing miners](core/STABILITY.md#two-miners-on-the-same-parent),
   C fetched the shared prefix once with unequal or missing checkpoints.
   Losing the entire hint file previously cost 12 repeat downloads.
+  When C restarted during a tie, it kept both blocks at height 29
+  and downloaded only the winning extension at 30.
   The [day-long outage review](core/STABILITY.md#observe-a-receiver-outage)
   covers an earlier build on three guests on one host.
 - The [native P2P build](core/P2P-BUILD.md) uses loopback sockets and pinned
@@ -57,7 +59,8 @@ Bitcoin P2MR address checks](core/P2MR.md). Two locked QBIT wallets kept
 one [pending payment after losing the saved mempool](core/P2MR.md#restart-without-the-saved-mempool)
 and the same receipt and change after confirmation. A separate
 [guest power-cut trial](core/P2MR.md#recover-after-a-guest-power-cut)
-checks one pending payment across two abrupt stops. Independent review
+recovered the original payment with the receiver loaded first. The
+second wallet added no duplicate credit. Independent review
 and testing across physical hosts remain open. No public launch or coin
 allocation has been decided. See [version history and test
 results](PROGRESS.md) and the [progress thread](https://github.com/blockchainjd/Qbit/issues/1).
@@ -74,7 +77,7 @@ require no npm installation, native binaries or private records.
 node --test --test-isolation=none --test-reporter=spec $(cat PUBLIC-TESTS.txt)
 ```
 
-The [public list](PUBLIC-TESTS.txt) passed 596 tests for dev.53. Unfiltered
+The [public list](PUBLIC-TESTS.txt) passed 601 tests for dev.54. Unfiltered
 test discovery also selects replays that need the private run archive.
 
 ### Check three local JavaScript peers

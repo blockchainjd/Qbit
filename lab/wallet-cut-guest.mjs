@@ -5,13 +5,15 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, rmSync, writeSync } from 'node:fs';
 import { release } from 'node:os';
 import { createInterface } from 'node:readline';
-import { sendPayment, snapshot } from '../core/check-address-restart.mjs';
+import { checkAccounting, checkOutput, sendPayment, snapshot } from '../core/check-address-restart.mjs';
 import { waitFor } from '../core/p2p-node.mjs';
 import { start } from '../core/test-core.mjs';
 
 const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
 const dump = '/data/regtest/mempool.dat';
+const receiverFirst = existsSync('/receiver-first');
 const sats = coins => Math.round(coins * 100_000_000);
+const signedHash = tx => createHash('sha256').update(tx.hex, 'hex').digest('hex');
 const emit = (event, fields) => writeSync(1, 'QBIT ' + JSON.stringify({ id: 'A', event, boot, ...fields }) + '\n');
 let stage = 'startup';
 
@@ -28,12 +30,25 @@ async function pool(rpc) {
   return { txids, sequence };
 }
 
+// Check the receiver before the sender can repopulate the pool, and again
+// after loading the sender. Keep signed bytes and wallet details in the VM.
+async function receipt(wallet, tx, tip) {
+  const entry = await wallet('gettransaction', tx.txid);
+  const coins = await wallet('listunspent', 0);
+  checkOutput(coins, entry, tx, 12, tip !== undefined);
+  checkAccounting(await wallet('getqbitbalance'), (await wallet('getbalances')).mine, entry,
+    { amount: 12, tip, isChange: false });
+  return { txid: entry.txid, signedSha256: signedHash(entry), outputs: coins.length,
+    vout: coins[0].vout, sats: sats(coins[0].amount), confirmations: entry.confirmations };
+}
+
 // Reconstruct the payment from the first locked wallet or the sole non-coinbase
 // transaction in the tip. The host sends no transaction, locator or resubmit RPC.
 async function recover(rpc, tip) {
   const loads = [];
   let tx;
-  for (const name of ['sender', 'receiver']) {
+  const order = receiverFirst ? ['receiver', 'sender'] : ['sender', 'receiver'];
+  for (const name of order) {
     assert.equal((await rpc('loadwallet', name)).name, name);
     const { txids, sequence } = await pool(rpc);
     const wallet = rpc.wallet(name);
@@ -47,8 +62,10 @@ async function recover(rpc, tip) {
     assert.deepEqual(txids, tip ? [] : [tx.txid]);
     assert.equal((await wallet('gettransaction', tx.txid)).hex, tx.hex);
     const wallets = await rpc('listwallets');
-    assert.deepEqual(wallets.sort(), loads.length ? ['receiver', 'sender'] : ['sender']);
-    loads.push({ name, locked: true, size: txids.length, sequence });
+    assert.deepEqual(wallets.sort(), loads.length ? ['receiver', 'sender'] : [name]);
+    const load = { name, locked: true, size: txids.length, sequence };
+    if (receiverFirst) load.receipt = await receipt(rpc.wallet('receiver'), tx, tip);
+    loads.push(load);
   }
   const reward = (await rpc('getblock', await rpc('getblockhash', 1), 2)).tx[0];
   const source = reward.vout[0].scriptPubKey.address;
@@ -80,7 +97,7 @@ async function inspect(rpc, expected, state, sync) {
   const { networkactive, connections } = await rpc('getnetworkinfo');
   return { ...state, networkactive, connections, guestSync: sync, noDump: true, sequence,
     size: txids.length, lockedWallets: 2, payment: { txid, input,
-      signedSha256: createHash('sha256').update(tx.hex, 'hex').digest('hex'),
+      signedSha256: signedHash(tx),
       receiveVout: receive.coin.vout, changeVout: change.coin.vout,
       receiveSats: sats(receive.coin.amount), changeSats: sats(change.coin.amount), feeSats: sats(fee) },
     confirmations: receive.coin.confirmations, changeConfirmations: change.coin.confirmations };
