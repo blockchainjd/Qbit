@@ -131,15 +131,18 @@ for (const confirmed of [false, true]) {
 }
 
 // Exercise the host verifier without starting a VM or needing any real wallet.
-function trial(syncPending, receiverFirst) {
+function trial(syncPending, receiverFirst, reorg) {
   const payment = { txid: 'a'.repeat(64), input: 'b'.repeat(64), signedSha256: 'c'.repeat(64),
     receiveVout: 1, changeVout: 0, receiveSats: 1_200_000_000, changeSats: 3_799_997_090, feeSats: 2910 };
   const ledger = height => ({ height, tip: String(height % 10).repeat(64),
     utxoHash: String(height % 10 + 1).repeat(64), verified: true, noDump: true });
+  const pending = reorg ? 103 : 101;
+  const branch = reorg ? { parent: ledger(101).tip, detached: ledger(102).tip,
+    fork: 'f'.repeat(64), head: ledger(103).tip } : undefined;
   const ready = (boot, height) => ({ ...ledger(height), id: 'A', event: 'ready', boot, wallets: 0,
     size: 0, sequence: 1, core: 320100, node: 'v24.0.0' });
   const cut = boot => ({ id: 'A', event: 'power-cut', boot, status: -9 });
-  function observation(boot, event, confirmations, sequence, guestSync) {
+  function observation(boot, event, confirmations, sequence, guestSync, height = pending + confirmations) {
     const size = 1 - confirmations;
     const order = receiverFirst ? ['receiver', 'sender'] : ['sender', 'receiver'];
     const loads = ['recover', 'reopen'].includes(event) ? order.map(name => ({
@@ -147,28 +150,37 @@ function trial(syncPending, receiverFirst) {
       receipt: receiverFirst ? { txid: payment.txid, signedSha256: payment.signedSha256,
         vout: payment.receiveVout, sats: payment.receiveSats, outputs: 1, confirmations } : undefined,
     })) : undefined;
-    return { id: 'A', event, boot, ...ledger(101 + confirmations), sequence, size, loads, guestSync,
+    return { id: 'A', event, boot, ...ledger(height), sequence, size, loads, guestSync,
+      branch: height >= 103 ? { ...branch } : undefined,
       networkactive: false, connections: 0, lockedWallets: 2, payment: { ...payment },
       confirmations, changeConfirmations: confirmations };
   }
   return {
     start: ready('one', 0),
-    sent: observation('one', syncPending ? 'send-sync' : 'send', 0, 2, syncPending),
+    sent: observation('one', syncPending && !reorg ? 'send-sync' : 'send', 0, 2, syncPending && !reorg, 101),
+    ...(reorg && {
+      original: observation('one', 'confirm', 1, 3, true, 102),
+      pending: observation('one', syncPending ? 'reorg-sync' : 'reorg', 0, 4, syncPending),
+    }),
     firstCut: cut('one'),
-    cold: ready('two', 101),
+    cold: { ...ready('two', pending), ...(reorg && !syncPending && { preload: {
+      height: pending, tip: branch.head, utxoHash: ledger(pending).utxoHash, verified: true, wallets: 0,
+      size: 1, txid: payment.txid, signedSha256: payment.signedSha256, dumpMoved: true,
+    } }) },
     recovered: observation('two', 'recover', 0, 2, false),
     confirmed: observation('two', 'confirm', 1, 3, true),
     secondCut: cut('two'),
-    final: ready('three', 102),
+    final: ready('three', pending + 1),
     reopened: observation('three', 'reopen', 1, 1, false),
     halt: { id: 'A', event: 'halt', boot: 'three', daemonStopped: true },
   };
 }
 
-function rejectChanges(changes, receiverFirst = false) {
+function rejectChanges(changes, receiverFirst = false, reorg = false) {
   const cases = [false, true].flatMap(sync => [null, ...changes].map(change => {
-    const trace = trial(sync, receiverFirst);
+    const trace = trial(sync, receiverFirst, reorg);
     change?.(trace);
+    if (reorg) return [sync, Object.values(trace), receiverFirst, reorg];
     return receiverFirst ? [sync, Object.values(trace), true] : [sync, Object.values(trace)];
   }));
   const result = execFileSync('python3', ['-B', 'test-support/wallet-cut.py'], {
@@ -220,4 +232,20 @@ test('a second cut must preserve the same signed bytes, payment, change and sing
     t => { t.confirmed.confirmations = 0; }, t => { t.reopened.changeConfirmations = 2; },
     t => { for (const row of Object.values(t)) if (row.payment) row.payment.receiveSats *= 2; },
   ]);
+});
+
+test('a heavier branch must displace the first confirmation before the receiver restores the payment', () => {
+  rejectChanges([
+    t => { t.cold.preload = { ...t.cold.preload, wallets: 1 }; },
+    t => { t.cold.preload = { ...t.cold.preload, dumpMoved: false }; },
+    t => { t.cold.preload = { ...t.cold.preload, signedSha256: 'd'.repeat(64) }; },
+    t => { t.cold.size = 1; }, t => { t.final.preload = { size: 1 }; },
+    t => { delete t.original; }, t => { t.original.height = 103; }, t => { t.original.confirmations = 0; },
+    t => { t.pending.confirmations = 1; }, t => { t.pending.size = 0; }, t => { t.pending.sequence++; },
+    t => { t.pending.branch.detached = t.pending.branch.fork; }, t => { t.pending.branch.parent = t.pending.tip; },
+    t => { t.recovered.branch.head = t.original.tip; }, t => { t.confirmed.tip = t.original.tip; },
+    t => { t.reopened.branch.fork = t.original.tip; }, t => { t.recovered.loads.reverse(); },
+    t => { t.recovered.loads[1].receipt.outputs++; }, t => { t.recovered.loads[0].receipt.confirmations++; },
+    t => { t.reopened.loads[0].receipt.sats *= 2; }, t => { t.reopened.payment.feeSats *= 2; },
+  ], true, true);
 });

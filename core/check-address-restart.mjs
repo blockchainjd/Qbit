@@ -163,7 +163,7 @@ export async function sendPayment(rpc, beforeSend) {
   return { miner, expected: { txid, change, source, target, fee, tx } };
 }
 
-async function displace(rpc, peer, tip, miner) {
+export async function displace(rpc, peer, tip, miner) {
   // A separately mined branch wins on work alone. Neither side invalidates a block.
   for (let h = 1; h <= 101; ++h) {
     const hash = await rpc('getblockhash', h);

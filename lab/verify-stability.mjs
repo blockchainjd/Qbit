@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { cancellationRelay, cancellationTransport, verifyRefresh } from './refresh-evidence.mjs';
+import { archivedRelayClient, cancellationRelay, cancellationTransport, verifyRefresh } from './refresh-evidence.mjs';
 
 const root = new URL('../', import.meta.url);
 const read = file => readFileSync(new URL(file, root));
@@ -251,6 +251,7 @@ export function verifyStability(legacy = record('v0.8/stability'), prior = recor
                                 current = record('v0.12-dev.37/stability')) {
   const baseline = checkBaseline();
   const sources = Object.fromEntries(files.map(file => [file, file === relay ? cancellationRelay :
+    file === 'core/relay-cli.mjs' ? archivedRelayClient :
     file === 'core/relay-transport.mjs' ? cancellationTransport : sha(file)]));
   const historical = { ...sources, 'core/relay-transport.mjs': originalTransport };
   assert.equal(new Set([sources[relay], originalRelay, importRelay]).size, 3);

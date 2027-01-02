@@ -2,10 +2,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, readFileSync, rmSync, writeSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { release } from 'node:os';
 import { createInterface } from 'node:readline';
-import { checkAccounting, checkOutput, sendPayment, snapshot } from '../core/check-address-restart.mjs';
+import { checkAccounting, checkOutput, displace, sendPayment, snapshot } from '../core/check-address-restart.mjs';
 import { waitFor } from '../core/p2p-node.mjs';
 import { start } from '../core/test-core.mjs';
 
@@ -77,7 +77,7 @@ async function recover(rpc, tip) {
 
 async function inspect(rpc, expected, state, sync) {
   const { tx, txid, fee } = expected;
-  const tip = state.height === 102 ? state.tip : undefined;
+  const tip = [102, 104].includes(state.height) ? state.tip : undefined;
   assert.equal(await rpc('getbestblockhash'), state.tip);
   const { receive, change } = await snapshot(rpc, expected, tip);
   const { txids, sequence } = await pool(rpc);
@@ -92,10 +92,25 @@ async function inspect(rpc, expected, state, sync) {
     assert.equal(output.value, coin.amount);
     assert.equal(output.scriptPubKey.hex, coin.scriptPubKey);
   }
+  // Recheck both branches from the local disk after each cut.
+  let branch;
+  if (state.height >= 103) {
+    const [old] = (await rpc('getchaintips')).filter(t => t.height === 102 && t.status === 'valid-fork');
+    const detached = await rpc('getblock', old.hash);
+    const parent = await rpc('getblockhash', 101);
+    assert.equal(detached.confirmations, -1);
+    assert.equal(detached.previousblockhash, parent);
+    assert.deepEqual(detached.tx.slice(1), [txid]);
+    const fork = await rpc('getblockhash', 102);
+    const head = await rpc('getblockhash', 103);
+    for (const block of [fork, head]) assert.equal((await rpc('getblock', block)).tx.length, 1);
+    assert.ok((await rpc('getblockheader', head)).chainwork > detached.chainwork);
+    branch = { parent, detached: old.hash, fork, head };
+  }
   if (sync) execFileSync('/bin/sync');
   assert.equal(existsSync(dump), false);
   const { networkactive, connections } = await rpc('getnetworkinfo');
-  return { ...state, networkactive, connections, guestSync: sync, noDump: true, sequence,
+  return { ...state, branch, networkactive, connections, guestSync: sync, noDump: true, sequence,
     size: txids.length, lockedWallets: 2, payment: { txid, input,
       signedSha256: signedHash(tx),
       receiveVout: receive.coin.vout, changeVout: change.coin.vout,
@@ -109,15 +124,34 @@ async function run() {
   // As in retry-guest, a dead daemon's cookie can race the next startup
   // probe. Remove only that transient file on this disposable VM's reboot.
   if (existsSync('/data/regtest')) rmSync('/data/regtest/.cookie', { force: true });
-  const node = await start('/bin/qbitd', '/data');
-  const { rpc } = node;
-  await waitFor('mempool replay', async () => (await rpc('getmempoolinfo')).loaded);
-  assert.equal(existsSync(dump), false);
-  let state = await ledger(rpc);
-  const { txids, sequence } = await pool(rpc);
+  async function coldStart() {
+    assert.equal(existsSync(dump), false);
+    const node = await start('/bin/qbitd', '/data');
+    const { rpc } = node;
+    await waitFor('mempool replay', async () => (await rpc('getmempoolinfo')).loaded);
+    assert.equal(existsSync(dump), false);
+    assert.deepEqual(await rpc('listwallets'), []);
+    return { node, rpc, state: await ledger(rpc), ...await pool(rpc) };
+  }
+  let cold = await coldStart();
+  let preload;
+  if (cold.state.height === 103 && cold.txids.length) {
+    // Core may reaccept the detached payment during chain replay, even
+    // without a saved pool. Record it before creating a separate cold
+    // start with the clean shutdown's dump set aside and no wallets.
+    assert.equal(cold.txids.length, 1);
+    const [txid] = cold.txids;
+    const tx = await cold.rpc('getrawtransaction', txid, true);
+    assert.equal(await cold.node.shutdown(), 0);
+    renameSync(dump, '/data/reorg.dump');
+    preload = { ...cold.state, txid, signedSha256: signedHash(tx), size: 1, wallets: 0, dumpMoved: true };
+    const before = cold.state;
+    cold = await coldStart();
+    assert.deepEqual(cold.state, before);
+  }
+  let { node, rpc, state, txids, sequence } = cold;
   assert.deepEqual(txids, []);
-  assert.deepEqual(await rpc('listwallets'), []);
-  emit('ready', { ...state, kernel: release(), node: process.version, core: node.version,
+  emit('ready', { ...state, preload, kernel: release(), node: process.version, core: node.version,
     noDump: true, wallets: 0, size: txids.length, sequence });
   let expected;
   for await (const command of createInterface({ input: process.stdin, terminal: false })) {
@@ -147,13 +181,26 @@ async function run() {
         assert.equal(state.tip, tip);
         break;
       }
+      case 'reorg':
+      case 'reorg-sync': {
+        const peer = await start('/bin/qbitd', mkdtempSync('/fork-'));
+        try {
+          const { address } = await rpc('decodescript', '0014' + randomBytes(20).toString('hex'));
+          await displace(rpc, peer.rpc, state.tip, address);
+          state = await ledger(rpc);
+          assert.deepEqual(state, await ledger(peer.rpc));
+        } finally {
+          assert.equal(await peer.shutdown(), 0);
+        }
+        break;
+      }
       case 'halt':
         assert.equal(await node.shutdown(), 0);
         emit(command, { daemonStopped: true });
         return;
       default: assert.fail();
     }
-    emit(command, { loads, ...await inspect(rpc, expected, state, ['send-sync', 'confirm'].includes(command)) });
+    emit(command, { loads, ...await inspect(rpc, expected, state, ['send-sync', 'confirm', 'reorg-sync'].includes(command)) });
   }
   assert.fail();
 }

@@ -7,6 +7,8 @@ import { GENESIS } from '../core/private-relay.mjs';
 
 const root = new URL('../', import.meta.url);
 const read = path => readFileSync(new URL(path, root));
+// Public revision 26aa286 predates the tied-checkpoint flush RPC.
+export const archivedRelayClient = 'e3b65bca9d80f677bfc932c061281be9a3a83ccb4adda60941da8d80f9ab5787';
 // The dev.37 trials used the in-memory relay before restart persistence.
 export const cancellationRelay = '66cae5e18abab52100de393fa997ad195f97e19240958bde8e8f45b1bafb0081';
 // Pin the transport used for those same runs, before optional tip reads.
@@ -75,6 +77,7 @@ export function verifyRefresh(report = JSON.parse(read('evidence/v0.12-dev.37/re
   assert.equal(report.daemon_sha256, JSON.parse(read('evidence/v0.8/stability.json')).daemon_sha256);
   assert.deepEqual(report.source_sha256, Object.fromEntries(sources.map(path =>
     [path, path === 'core/recovery-relay.mjs' ? cancellationRelay :
+      path === 'core/relay-cli.mjs' ? archivedRelayClient :
       path === 'core/relay-transport.mjs' ? cancellationTransport :
       createHash('sha256').update(read(path)).digest('hex')])));
   assert.ok(Date.parse(report.started_utc) < Date.parse(report.completed_utc));
