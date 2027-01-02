@@ -9,6 +9,7 @@ from time import monotonic_ns
 
 sys.dont_write_bytecode = True
 from cluster import Cluster, IPS, ROOT, digest, require, same
+from checkpoint_cut import power_cut
 from distant import audit, poll, sequence
 from refresh_trial import MODULES
 
@@ -69,6 +70,8 @@ def run(args):
     expected = json.loads((ROOT / 'evidence/v0.8/stability.json').read_bytes())['daemon_sha256']
     require(digest(args.binary) == expected, 'expected the pinned offline daemon')
     modules = [*MODULES, 'lab/refresh_trial.py', 'lab/distant.py']
+    if args.cut_tie:
+        modules.extend(['lab/checkpoint_cut.py', 'lab/retry_trial.py'])
     with Cluster(args.tools, args.binary, 'lab/distant-guest.mjs', modules, args.report) as lab:
         require(lab.daemon == expected, 'daemon changed before launch')
         a, b, c = [lab.boot(name) for name in 'ABC']
@@ -142,29 +145,49 @@ def run(args):
         same(first, idle)
         check_pages(idle, order)
 
-        if args.restart_tie:
+        if args.restart_tie or args.cut_tie:
             active, sibling = (winner, loser) if a_first else (loser, winner)
-            before = audit(c, active)
-            require(before['checkpoint'] == dict(tip=active[-1], peers=[
-                [IPS['A'], winner[-1]], [IPS['B'], loser[-1]]]), 'missing tied checkpoints')
-            same(before, c.act('halt'))
+            hints = dict(tip=active[-1], peers=[[IPS['A'], winner[-1]], [IPS['B'], loser[-1]]])
+            if args.cut_tie:
+                # Auditing C here would flush its index. Kill the VM first,
+                # then use the matching miner as an independent ledger reference.
+                marker = power_cut(lab, c, 'forks')
+                same(first, marker)
+                require(marker['sides'][0]['hash'] == sibling[-1], 'missing side at power cut')
+            else:
+                reference = audit(c, active)
+                require(reference['checkpoint'] == hints, 'missing tied checkpoints')
+                same(reference, c.act('halt'))
             c = lab.boot('C')
-            same(before, lab.ready(c, restored=True))
-            restored = audit(c, active)
-            require(restored['offline'] and restored['checkpoint'] == before['checkpoint']
-                    and restored['utxoHash'] == before['utxoHash'], 'changed ledger or hints on reboot')
-            side(c, sibling[-1])
+            boot = lab.ready(c, restored=True)
+            if args.cut_tie:
+                # Either equal-work sibling can be active on replay. Check that
+                # exact ledger against its miner before enabling C's network.
+                if not args.expect_rollback and boot['tip'] == sibling[-1]:
+                    active, sibling = sibling, active
+                reference = audit(a if active is winner else b, active)
+            expected_boot = before if args.expect_rollback else reference
+            same(expected_boot, boot)
+            restored = audit(c, shared[:17] if args.expect_rollback else active)
+            require(restored['offline'] and restored['checkpoint'] == hints
+                    and restored['utxoHash'] == expected_boot['utxoHash'], 'changed ledger or hints on reboot')
+            if not args.expect_rollback:
+                side(c, sibling[-1])
             require(not c.act('reconnect')['offline'], 'C stayed offline')
             # The new puller starts with A even if B previously answered first.
             order = [('A', winner, 29), ('B', loser, 29)]
             resumed = c.act('pull')
-            same(before, resumed)
-            expected = [(host, chain, 28 if args.expect_replay and chain is sibling else anchor)
-                        for host, chain, anchor in order]
-            check_pages(resumed, expected, repeats=int(args.expect_replay), known=[sibling[-1]])
+            same(reference, resumed)
+            if args.expect_rollback:
+                # The daemon forgot these bodies, but the network already delivered all 14.
+                check_pages(resumed, [('A', winner, 16), ('B', loser, 28)], staged=1)
+            else:
+                expected = [(host, chain, 28 if args.expect_replay and chain is sibling else anchor)
+                            for host, chain, anchor in order]
+                check_pages(resumed, expected, repeats=int(args.expect_replay), known=[sibling[-1]])
             side(c, sibling[-1])
             settled = c.act('pull')
-            same(before, settled)
+            same(reference, settled)
             check_pages(settled, order)
 
         extension = a.act('outwork')
@@ -201,10 +224,14 @@ if __name__ == '__main__':
     layout.add_argument('--missing', action='store_true', help='discard the entire hint file and restart the receiver puller')
     layout.add_argument('--unequal', action='store_true', help='start C with A at 16 and B at 4')
     layout.add_argument('--restart-tie', action='store_true', help='reboot C with both blocks stored at 29')
+    layout.add_argument('--cut-tie', action='store_true', help='kill the receiver VM at the tie without shutdown')
+    parser.add_argument('--expect-rollback', action='store_true', help='require the dev.54 rollback and 14 repeats')
     parser.add_argument('--expect-replay', action='store_true', help='require the dev.53 repeat after reboot')
     parser.add_argument('--streaming', action='store_true', help='delay A after one response body byte')
     parser.add_argument('--control', action='store_true', help='expect 12 repeats on the historical relay')
     args = parser.parse_args()
+    if args.expect_rollback and not (args.cut_tie and args.streaming) or args.cut_tie and args.control:
+        parser.error('use --cut-tie --streaming --expect-rollback for the dev.54 comparison')
     if args.expect_replay and not args.restart_tie or args.restart_tie and args.control:
         parser.error('use --restart-tie with --expect-replay for the dev.53 comparison')
     if args.control and args.streaming != (args.unequal or args.missing or args.missing_peer):

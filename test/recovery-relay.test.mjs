@@ -1312,7 +1312,7 @@ test('a checkpoint in a sparse gap still precedes older entries when the new for
   assert.deepEqual(sent.slice(cursor - 1, cursor + 2), [a.ids[17], a.ids[16], a.ids[13]]);
   assert.deepEqual([result.received, result.staged, result.duplicate], [26, 13, 0]);
 });
-async function tiedRestart(t) {
+async function tiedRestart(t, flush) {
   const checkpointDir = mkdtempSync(join(tmpdir(), 'qbit-tie-'));
   t.after(() => rmSync(checkpointDir, {recursive:true, force:true}));
   const target = receiver(branch(28));
@@ -1323,12 +1323,17 @@ async function tiedRestart(t) {
   const requests = [];
   const work = 'a'.repeat(64);
   const info = {height:29, previousblockhash:parent, chainwork:work};
+  const file = join(checkpointDir, 'relay-checkpoints.json');
   const side = {hash:sibling, height:29, branchlen:1, status:'valid-headers'};
   const block = {...info, hash:sibling, confirmations:-1, tx:['c'.repeat(64)]};
   const rpc = async (method, id, verbosity) => {
+    if (method === 'gettxoutsetinfo') {
+      assert.equal(id, 'none');
+      return flush ? flush(file, tip) : {bestblock:tip};
+    }
     if (method === 'getchaintips') return [side];
     if (method === 'getblock' && verbosity === 1) {
-      assert.equal(id, sibling);
+      assert.equal(id, block.hash);
       return block;
     }
     const result = await target.rpc(method, id, verbosity);
@@ -1344,6 +1349,7 @@ async function tiedRestart(t) {
       return reply;
     },
   });
+  if (flush) return {pull:open(), file, target, tip, sibling};
   const tie = await open()();
   assert.deepEqual([tie.accepted, tie.staged, tie.duplicate], [1, 1, 0]);
   assert.deepEqual(target.submitted, [tip, sibling]);
@@ -1401,4 +1407,63 @@ test('restart at a tie requires a stored eligible tip, matching parent and equal
     assert.ok(!requests[1][1].includes(sibling));
     assert.equal(resumed.duplicate, 1);
   }
+});
+
+test('a crash can switch active siblings without losing the old tip as a paging cursor', async t => {
+  const {open, target, tip, sibling, side, block, requests, heights, forks} = await tiedRestart(t);
+  target.active[29] = sibling;
+  side.hash = block.hash = tip;
+  const pull = open();
+  assert.equal((await pull()).received, 0);
+  assert.deepEqual(requests[0][1].slice(0,2), [sibling,tip]);
+  assert.equal(target.active.at(-1), sibling);
+  heights.set(A, 30);
+  assert.equal((await pull()).received, 1);
+  assert.deepEqual(target.active, forks.get(A).ids);
+  assert.deepEqual(target.submitted, [tip, sibling, forks.get(A).ids[30]]);
+});
+
+test('a flipped checkpoint still requires a locally verified sibling body', async t => {
+  const {open, target, tip, sibling, side, block, requests} = await tiedRestart(t);
+  target.active[29] = sibling;
+  side.hash = block.hash = tip;
+  block.tx = [];
+  const resumed = await open()();
+  assert.ok(!requests[0][1].includes(tip));
+  assert.equal(resumed.duplicate, 1);
+});
+
+test('a new tied checkpoint waits for Core once, before either cursor is published', async t => {
+  let calls = 0;
+  const {pull, file, tip, sibling} = await tiedRestart(t, (path, active) => {
+    ++calls;
+    assert.throws(() => readFileSync(path), {code:'ENOENT'});
+    return {bestblock:active};
+  });
+  assert.equal((await pull()).staged, 1);
+  assert.equal(calls, 1);
+  assert.deepEqual(JSON.parse(readFileSync(file)), {
+    version:1, genesis:GENESIS, scope:'', tip, peers:[[A,tip],[B,sibling]],
+  });
+  assert.equal((await pull()).received, 0);
+  assert.equal(calls, 1);
+});
+
+test('failed or stale disk flush keeps the previous checkpoint until a verified retry', async t => {
+  let calls = 0;
+  const {pull, file, target, tip} = await tiedRestart(t, (path, active) => {
+    if (++calls === 1) throw new Error('disk unavailable');
+    return {bestblock:calls === 2 ? GENESIS : active};
+  });
+  const previous = JSON.stringify({version:1, genesis:GENESIS, scope:'', tip:target.active.at(-1),
+    peers:[[A,target.active.at(-1)],[B,target.active.at(-1)]]});
+  writeFileSync(file, previous, {mode:0o600});
+  await assert.rejects(pull(), /disk unavailable/);
+  assert.equal(readFileSync(file, 'utf8'), previous);
+  await assert.rejects(pull(), /tip changed/i);
+  assert.equal(readFileSync(file, 'utf8'), previous);
+  assert.equal((await pull()).received, 0);
+  assert.equal(JSON.parse(readFileSync(file)).tip, tip);
+  assert.equal(target.submitted.length, 2);
+  assert.equal(calls, 3);
 });

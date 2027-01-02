@@ -25,8 +25,10 @@ ledger replay with an independent guest journal. With one hint missing
 or the entire file lost, C received just 14 distinct blocks in the race.
 After a clean reboot at the tie, C retained both siblings and downloaded
 only block 30. The previous relay downloaded the inactive sibling again.
-Next, cut power to the guest during the tie. Check the block bodies and
-hints that survive on disk. Count bodies by hash. Require zero repeats, empty
+An abrupt guest stop also preserved both siblings after a completed poll.
+The earlier receiver reopened at 16 and downloaded 14 blocks again.
+Next, cut power after Core flushes the tied blocks but before the relay
+replaces the older hints. Count bodies by hash. Require zero repeats, empty
 settled polls, at most one retry per peer and at most 64 locator entries.
 
 - Compare each transfer with the active hashes already on disk. Report
@@ -65,8 +67,10 @@ preserved a single payment before and after a reorganization. With the
 locked wallet restored the original transaction in its trial. The
 [power-loss trial](P2MR.md#recover-after-a-guest-power-cut) also
 passed with the receiver loaded first. Loading the sender added no
-second payment. Next, repeat the receiver-first recovery when a competing
-branch displaces the confirmation. Require one final credit and one fee.
+second payment. When a competing branch displaced the confirmation at
+102, the receiver restored the pending payment from an empty pool and
+reconfirmation at 104 left one credit. Next, check a second displacement
+before the wallets reopen. Require one final credit and one fee.
 Keep consensus rules and witness assignments unchanged.
 
 ## P1 · Exercise migration and measure costs

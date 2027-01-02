@@ -56,11 +56,14 @@ def prepare(work, tools, binary, expected, receiver_first=False):
     return disk
 
 
-def exercise(work, tools, disk, sync_pending):
+def exercise(work, tools, disk, sync_pending, reorg):
     events = []
     original = disk.stat()
     # No peer is attached to the opposite end of this socketpair.
-    for commands in [('send-sync' if sync_pending else 'send',), ('recover', 'confirm'), ('reopen', 'halt')]:
+    first = ['send', 'confirm', 'reorg'] if reorg else ['send']
+    if sync_pending:
+        first[-1] += '-sync'
+    for commands in [first, ('recover', 'confirm'), ('reopen', 'halt')]:
         require(samestat(disk.stat(), original), 'disk replaced')
         wire, idle = socket.socketpair()
         with wire, idle:
@@ -84,24 +87,43 @@ def exercise(work, tools, disk, sync_pending):
     return events
 
 
-def verify(events, sync_pending, receiver_first=False):
-    require(type(receiver_first) is bool, 'invalid wallet order')
-    start, sent, cut1, cold, recovered, confirmed, cut2, final, reopened, halt = events
-    require([e['event'] for e in events] == ['ready', 'send-sync' if sync_pending else 'send',
-            'power-cut', 'ready', 'recover', 'confirm', 'power-cut', 'ready', 'reopen', 'halt'],
-            'unexpected wallet trial sequence')
+def verify(events, sync_pending, receiver_first=False, reorg=False):
+    require(type(receiver_first) is type(reorg) is type(sync_pending) is bool and
+            (not reorg or receiver_first), 'invalid wallet mode')
+    start, *prefix, pending, cut1, cold, recovered, confirmed, cut2, final, reopened, halt = events
+    first = ['send', 'confirm', 'reorg'] if reorg else ['send']
+    if sync_pending:
+        first[-1] += '-sync'
+    require([e['event'] for e in events] == ['ready', *first, 'power-cut', 'ready', 'recover',
+            'confirm', 'power-cut', 'ready', 'reopen', 'halt'], 'unexpected wallet trial sequence')
     require(len({start['boot'], cold['boot'], final['boot']}) == 3, 'missing fresh boots')
-    for ready, group in [(start, events[:3]), (cold, events[3:7]), (final, events[7:])]:
+    for ready, group in [(start, events[:-7]), (cold, events[-7:-3]), (final, events[-3:])]:
         require(ready['boot'] and all(e['id'] == 'A' and e['boot'] == ready['boot'] for e in group),
                 'guest boot mismatch')
         require(ready['core'] == 320100 and ready['node'].startswith('v24.') and
                 ready['wallets'] == ready['size'] == 0, 'unexpected startup state')
     require(cut1['status'] == cut2['status'] == -signal.SIGKILL and halt['daemonStopped'] is True,
             'wrong shutdown status')
-    require(start['height'] == 0 and sent['height'] == 101 and confirmed['height'] == 102 and
-            sent['tip'] != confirmed['tip'] and sent['utxoHash'] != confirmed['utxoHash'],
+    sent = events[1]
+    observations = [(pending, 0, sync_pending), (recovered, 0, False), (confirmed, 1, True), (reopened, 1, False)]
+    if reorg:
+        original = prefix[1]
+        observations.extend([(sent, 0, False), (original, 1, True)])
+        branch = pending['branch']
+        fork = branch['fork']
+        require(re.fullmatch('[0-9a-f]{64}', fork) and
+                branch == dict(parent=sent['tip'], detached=original['tip'], fork=fork, head=pending['tip']) and
+                all(row['branch'] == branch for row in (recovered, confirmed, reopened)) and
+                len({*branch.values(), confirmed['tip']}) == 5, 'wrong competing branch')
+        require(original['height'] == 102 and original['sequence'] == sent['sequence'] + 1 and
+                pending['sequence'] == original['sequence'] + 1 and
+                len({row['utxoHash'] for row in (sent, original, pending, confirmed)}) == 4,
+                'missing confirmation or reacceptance')
+    require(start['height'] == 0 and sent['height'] == 101 and pending['height'] == (103 if reorg else 101)
+            and confirmed['height'] == pending['height'] + 1 and pending['tip'] != confirmed['tip']
+            and pending['utxoHash'] != confirmed['utxoHash'],
             'wrong confirmation')
-    for before, ready, after in [(sent, cold, recovered), (confirmed, final, reopened)]:
+    for before, ready, after in [(pending, cold, recovered), (confirmed, final, reopened)]:
         for key in ('height', 'tip', 'utxoHash'):
             require(before[key] == ready[key] == after[key], 'changed ledger on reboot')
     payment = sent['payment']
@@ -110,13 +132,17 @@ def verify(events, sync_pending, receiver_first=False):
             'wrong payment, change or fee')
     for key in ('txid', 'input', 'signedSha256'):
         require(re.fullmatch('[0-9a-f]{64}', payment[key]), 'missing payment identity')
-    for row in (start, sent, cold, recovered, confirmed, final, reopened):
+    require('preload' not in start and 'preload' not in final, 'unexpected preloaded pool')
+    if 'preload' in cold:
+        require(reorg and cold['preload'] == dict(height=103, verified=True, tip=pending['tip'],
+                utxoHash=pending['utxoHash'], txid=payment['txid'], signedSha256=payment['signedSha256'],
+                size=1, wallets=0, dumpMoved=True), 'unexpected payment before wallet recovery')
+    for row in (start, *prefix, pending, cold, recovered, confirmed, final, reopened):
         require(row['verified'] is row['noDump'] is True and type(row['sequence']) is int and
                 row['sequence'] > 0, 'unverified state')
         for key in ('tip', 'utxoHash'):
             require(re.fullmatch('[0-9a-f]{64}', row[key]), 'missing ledger digest')
-    for row, count, sync in [(sent, 0, sync_pending), (recovered, 0, False),
-                             (confirmed, 1, True), (reopened, 1, False)]:
+    for row, count, sync in observations:
         require(row['payment'] == payment and row['lockedWallets'] == 2 and row['connections'] == 0
                 and row['networkactive'] is False and row['guestSync'] is sync and
                 row['confirmations'] == row['changeConfirmations'] == count and row['size'] == 1-count,
@@ -144,14 +170,14 @@ def run(args):
     with tempfile.TemporaryDirectory(prefix='qbit-wallet-cut-') as directory:
         work = Path(directory)
         disk = prepare(work, args.tools.resolve(), args.binary.resolve(), expected, args.receiver_first)
-        events = exercise(work, args.tools.resolve(), disk, args.sync_pending)
-        verify(events, args.sync_pending, args.receiver_first)
+        events = exercise(work, args.tools.resolve(), disk, args.sync_pending, args.reorg)
+        verify(events, args.sync_pending, args.receiver_first, args.reorg)
     require(all(digest(ROOT / path) == value for path, value in sources.items())
             and digest(args.binary) == expected, 'test inputs changed')
     report = dict(result='pass', started_utc=started, completed_utc=utc(),
                   topology='One QEMU TCG Linux guest, same disposable ext4 image, no peers',
                   daemon_sha256=expected, source_sha256=sources, syncPending=args.sync_pending,
-                  receiverFirst=args.receiver_first, events=events)
+                  receiverFirst=args.receiver_first, reorg=args.reorg, events=events)
     with args.report.open('x') as out:
         json.dump(report, out)
         out.write('\n')
@@ -164,5 +190,9 @@ if __name__ == '__main__':
     parser.add_argument('report', type=Path)
     parser.add_argument('--sync-pending', action='store_true', help='also sync the guest after sending')
     parser.add_argument('--receiver-first', action='store_true', help='load the receiver first on both reboots')
-    run(parser.parse_args())
+    parser.add_argument('--reorg', action='store_true', help='displace the confirmation before the first cut')
+    args = parser.parse_args()
+    if args.reorg and not args.receiver_first:
+        parser.error('--reorg requires --receiver-first')
+    run(args)
     print('PASS', parser.prog)

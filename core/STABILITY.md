@@ -178,6 +178,9 @@ from a stored sibling. It must be a one-block branch marked
 and checks its hash, height, parent and work against the tie. A header
 alone is insufficient. The sibling only locates the next page. It cannot
 lower the recovery floor or decide which branch wins.
+If Core restarts on the other equal-work block, both tips must be in
+the saved peer list. The receiver checks the old tip as a stored sibling
+of the new one before offering it to its original peer.
 Missing, malformed or unrelated data falls back to ordinary synchronization,
 which may repeat blocks. Unsafe file types or permissions and I/O errors
 fail the poll. If the CLI reports `waiting for local lab`, check the
@@ -200,7 +203,7 @@ crash the last complete file may describe an earlier tip. The puller
 now asks Core to confirm that the saved tip is an ancestor of the live
 tip on the active chain. Each saved hint must also be active. A hint
 above the older snapshot invalidates that snapshot. An unknown or
-displaced saved tip triggers a normal locator search, which can repeat
+displaced tip outside the verified tie triggers a normal search, which can repeat
 blocks. The reader opens only the committed file.
 
 To reproduce the fault, use fresh report paths and the same pinned lab
@@ -559,6 +562,37 @@ For the control, run this host driver in a separate dev.53 checkout with
 B's stored block again (1,066 JSON bytes). The flag checks the expected
 repeat and leaves the relay implementation unchanged. These measurements
 exclude probes and transport overhead. This reboot used a clean shutdown.
+
+Use `--cut-tie` instead of `--restart-tie` for an abrupt stop.
+The host kills C's QEMU process after observing both blocks and an empty
+poll. It does not ask C for a UTXO audit at 29 before the cut, since that
+query itself can flush Core's index. Core may select either sibling
+on restart. The miner matching C's restored tip supplies the reference
+UTXO digest. Before reconnecting, C must match that ledger, retain the
+other block body and show both original peer hints on the same disk.
+
+| First poll after the cut | Height on disk | Bodies downloaded again | JSON page bytes |
+| --- | ---: | ---: | ---: |
+| dev.54, A streaming | 16 | 14 | 7,552 |
+| A streaming | 29 | 0 | 568 |
+| A delayed, B active first | 29 | 0 | 568 |
+
+Run this host driver against dev.54 with `--cut-tie --streaming --expect-rollback`
+for the control. Both relay hints survived, yet Core reopened at 16.
+It counted zero duplicates because it had forgotten the blocks. Compare
+the hashes delivered over both boots to detect all 14 repeats. With the
+fix, C fetched only block 30 after the tie broke. All three ledgers agreed.
+
+For a newly staged sibling, the persistent receiver calls the local
+`gettxoutsetinfo` RPC with the single argument `none` before writing
+the checkpoint. In the pinned Core 32.1 build this flushes the index and
+chainstate. The result must match the active tip. A failed call leaves
+the previous file intact and the next poll retries while the tie persists.
+The call can scan the UTXO set, so normal active-chain downloads and
+settled polls skip it. Unindexed large chains may incur significant cost.
+The tests cover completed polls with both bodies stored. A crash during
+the flush or checkpoint replacement and a physical disk power loss are
+outside this measurement.
 
 Use `--missing` to remove the disposable guest's hint file at height 16
 and create a fresh puller. The Core data directory stays intact. For the

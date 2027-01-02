@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
+import { archivedRelayClient } from './refresh-evidence.mjs';
 
 const root = new URL('../',import.meta.url);
 const read = path => readFileSync(new URL(path,root));
@@ -11,6 +12,7 @@ const files = ['link.mjs','core/test-core.mjs','core/keypath.mjs','core/bitcoin-
   'lab/native-guest.mjs','lab/native-init.sh','lab/native-mesh.py','lab/mesh.py',
   'lab/accept.py','lab/create-mesh.mjs','lab/archive.py'];
 const sources = Object.fromEntries(files.map(path => [path,sha(path)]));
+sources['core/relay-cli.mjs'] = archivedRelayClient;
 // Both mesh reports predate the optional pre-header cancellation signal.
 sources['core/relay-transport.mjs'] = '31f63943cc9e01e9afc546cacfc0f7598c1fdb0d40cccc5d4615b254dc7f2c8e';
 const ips = {A:'10.17.17.1',B:'10.17.17.2',C:'10.17.17.3'};

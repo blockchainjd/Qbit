@@ -93,11 +93,16 @@ function checkpointFile(directory, scope, hosts) {
           !state.peers.every((pair, i) => Array.isArray(pair) && pair.length === 2 && pair[0] === hosts[i])) {
         return;
       }
-      // A crash can leave Core ahead of the last atomic checkpoint replacement.
-      // Reuse an older snapshot only on the same active chain.
+      // On a tied restart Core can select either sibling. Only reuse the
+      // old tip as a cursor if Core still has its body and both peers are
+      // accounted for. Never use a checkpoint to choose the active chain.
       let ceiling = Infinity;
       let floor = Infinity;
-      if (state.tip !== tip) {
+      const flipped = state.tip !== tip && state.peers.some(([,id]) => id === tip) &&
+        state.peers.some(([,id]) => id === state.tip) &&
+        (await localHeader(rpc, state.tip))?.confirmations === -1 && await storedSibling(rpc, state.tip, tip);
+      if (state.tip !== tip && !flipped) {
+        // A crash can also leave Core ahead of the last atomic replacement.
         ceiling = await activeHeight(rpc, state.tip);
         if (ceiling === undefined || !(ceiling < await activeHeight(rpc, tip))) return;
       }
@@ -109,8 +114,8 @@ function checkpointFile(directory, scope, hosts) {
         ? state.pending : [];
       for (const [host, hash] of state.peers) {
         const header = await localHeader(rpc, hash);
-        if (header?.confirmations === -1 && state.tip === tip && !outstanding.includes(host) &&
-            await storedSibling(rpc, hash, tip)) {
+        if (header?.confirmations === -1 && !outstanding.includes(host) &&
+            (flipped ? hash === state.tip : state.tip === tip && await storedSibling(rpc, hash, tip))) {
           valid.set(host, hash);
           continue;
         }
@@ -174,7 +179,7 @@ export function recoveryPuller({rpc,hosts,fetchPage,fetchTip,graceMs=15_000,chec
     throw new Error('Invalid recovery configuration');
   }
   const file = checkpointDir === undefined ? null : checkpointFile(checkpointDir, checkpointScope, hosts);
-  let checkpoints, recovery;
+  let checkpoints, recovery, checkStaged = false;
   let inFlight, preferred = hosts[0];
   async function round() {
     let queue = Promise.resolve();
@@ -321,6 +326,7 @@ export function recoveryPuller({rpc,hosts,fetchPage,fetchTip,graceMs=15_000,chec
             }
           }
           const next = result.cursor ?? data.tip;
+          if (file && row.staged && next !== sparse[0]) checkStaged = true;
           if (next !== GENESIS) checkpoints.set(host,next);
           else checkpoints.delete(host);
           if (recovery?.pending.delete(host) && !recovery.pending.size) recovery = undefined;
@@ -358,6 +364,18 @@ export function recoveryPuller({rpc,hosts,fetchPage,fetchTip,graceMs=15_000,chec
     for (const row of deferred) {
       row.refreshed = true;
       await read(row);
+    }
+    // Core 32.1 flushes the block index and chainstate before returning
+    // UTXO statistics. Do this only for a newly stored sibling. An idle
+    // retry must not publish either cursor if the previous flush failed.
+    if (checkStaged) {
+      for (const hash of checkpoints.values()) {
+        if (hash === sparse[0] || !await storedSibling(rpc, hash, sparse[0])) continue;
+        const state = await rpc('gettxoutsetinfo', 'none');
+        if (state.bestblock !== sparse[0]) throw new Error('Relay tip changed during flush');
+        break;
+      }
+      checkStaged = false;
     }
     file?.save(sparse[0], checkpoints, recovery?.pending);
     const sources = hosts.map(host=>rows.get(host));

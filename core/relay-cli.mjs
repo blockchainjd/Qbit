@@ -33,8 +33,10 @@ export function relayRpc(datadir, port) {
   if (!/^__cookie__:[a-f0-9]{64}$/.test(auth)) throw new Error('Invalid lab cookie');
   let seq = 0;
   return async (method,...params) => {
-    if (!methods.has(method) && !(method === 'help' && params.length === 1 &&
-        params[0] === 'getnewqbitaddress')) throw new Error('Disallowed relay RPC');
+    const allowedQuery = params.length === 1 && (
+      (method === 'help' && params[0] === 'getnewqbitaddress') ||
+      (method === 'gettxoutsetinfo' && params[0] === 'none'));
+    if (!methods.has(method) && !allowedQuery) throw new Error('Disallowed relay RPC');
     const id = ++seq;
     const body = JSON.stringify({jsonrpc:'2.0',method,params,id});
     const answer = await new Promise((resolve,reject)=>{

@@ -186,6 +186,9 @@ test('local RPC client rejects exposed or symlinked cookies and forbids wallet o
   for (const method of ['stop','sendqbit','getnewqbitaddress','help','getwalletinfo']) {
     await assert.rejects(rpc(method,'wallet'),/Disallowed/);
   }
+  for (const args of [[], ['hash_serialized_3'], ['none', 10], ['none', null, false]]) {
+    await assert.rejects(rpc('gettxoutsetinfo', ...args), /Disallowed/);
+  }
   rmSync(file);
   symlinkSync(join(dir,'fake'),file);
   assert.throws(()=>relayRpc(dir,18443),/private lab cookie/);

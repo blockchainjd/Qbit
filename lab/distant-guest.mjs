@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { readFileSync, unlinkSync } from 'node:fs';
+import { readFileSync, rmSync, unlinkSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { createInterface } from 'node:readline';
 import { loadLink } from '../link.mjs';
@@ -48,6 +48,9 @@ function observeBody(host, signal, request) {
 }
 
 async function run() {
+  // A previous daemon can leave its transient RPC cookie behind after
+  // a guest power cut. Only the returning VM owns this disposable disk.
+  if (id === 'C' && offline()) rmSync('/data/regtest/.cookie', { force: true });
   const node = await start('/bin/qbitd', '/data');
   const rpc = relayRpc('/data', node.port);
   await verifyLab(rpc);

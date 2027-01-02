@@ -166,3 +166,19 @@ identities, one payment of 12, change of 37.99997090 and one fee of
 The host disk stays powered. A missing explicit sync does not prove
 which writes reached storage. The trial does not interrupt an in-flight
 wallet write or test physical device caches.
+
+To displace the first confirmation, use `--receiver-first --reorg` with
+either command and a fresh report. A second offline daemon builds blocks
+102 and 103 on the common parent at 101 without the payment. Its greater
+work displaces the original 102 and the payment becomes pending again.
+The two daemons compare ledgers at 103. The host cuts guest power at 103
+and again after reconfirmation at 104. In this mode `--sync-pending`
+requests an additional guest sync after the reorganization.
+
+Core can return the payment to the pool during startup with no wallets
+loaded. If so, the trial verifies the signed payment, records that
+observation, stops the daemon, sets its pool dump aside and starts again
+on the same chain. The receiver must independently restore the original
+payment from a verified empty pool. The sender must leave the pool sequence
+unchanged. The final restart must show one confirmation, one receipt,
+one change output, one fee and an empty pool.
